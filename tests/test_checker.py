@@ -1,10 +1,18 @@
 """Tests for internal and external link checking."""
 
+import http.client
 import urllib.error
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from linkguard.checker import check_external_link, run_checks
+from linkguard.checker import (
+    _AnchorLookup,
+    _html_anchors,
+    _RequestResult,
+    check_external_link,
+    run_checks,
+)
+from linkguard.fixer import apply_redirect_fixes
 from linkguard.models import LinkRef, LinkStatus
 
 
@@ -58,7 +66,7 @@ def test_external_redirect_detected() -> None:
     )
     with patch(
         "linkguard.checker._request_url",
-        return_value=(200, "https://github.com/newuser/repo", 301),
+        return_value=_RequestResult(200, "https://github.com/newuser/repo", 301),
     ):
         result = check_external_link(link)
 
@@ -88,6 +96,151 @@ def test_external_404_detected() -> None:
     assert result.status_code == 404
 
 
+def test_external_anchor_present_passes_clean() -> None:
+    link = LinkRef(
+        source_file=Path("README.md"),
+        line_number=1,
+        target="https://example.com/docs#setup",
+        is_external=True,
+    )
+    with (
+        patch(
+            "linkguard.checker._request_url",
+            return_value=_RequestResult(200, "https://example.com/docs", None),
+        ),
+        patch(
+            "linkguard.checker._fetch_anchor_lookup",
+            return_value=_AnchorLookup({"setup"}),
+        ),
+    ):
+        result = check_external_link(link)
+
+    assert result.status == LinkStatus.OK
+    assert result.final_url == "https://example.com/docs#setup"
+
+
+def test_redirect_with_missing_anchor_needs_review_and_still_fixes(tmp_path: Path) -> None:
+    readme = tmp_path / "README.md"
+    readme.write_text("[Setup](https://example.com/old#setup)\n", encoding="utf-8")
+    link = LinkRef(
+        source_file=readme,
+        line_number=1,
+        target="https://example.com/old#setup",
+        is_external=True,
+    )
+    with (
+        patch(
+            "linkguard.checker._request_url",
+            return_value=_RequestResult(200, "https://example.com/new", 301),
+        ),
+        patch(
+            "linkguard.checker._fetch_anchor_lookup",
+            return_value=_AnchorLookup({"install"}),
+        ),
+    ):
+        result = check_external_link(link)
+
+    assert result.status == LinkStatus.REVIEW
+    assert result.status_code == 301
+    assert result.permanent_redirect_code == 301
+    assert result.final_url == "https://example.com/new#setup"
+    assert "anchor #setup was not found" in result.message
+    assert apply_redirect_fixes([result]) == 1
+    assert readme.read_text(encoding="utf-8") == "[Setup](https://example.com/new#setup)\n"
+
+
+def test_redirect_to_explicit_anchor_checks_the_destination_fragment() -> None:
+    link = LinkRef(
+        source_file=Path("README.md"),
+        line_number=1,
+        target="https://example.com/old#setup",
+        is_external=True,
+    )
+    with (
+        patch(
+            "linkguard.checker._request_url",
+            return_value=_RequestResult(200, "https://example.com/new#install", 301),
+        ),
+        patch(
+            "linkguard.checker._fetch_anchor_lookup",
+            return_value=_AnchorLookup({"install"}),
+        ),
+    ):
+        result = check_external_link(link)
+
+    assert result.status == LinkStatus.REDIRECT
+    assert result.final_url == "https://example.com/new#install"
+
+
+def test_external_anchor_unconfirmed_needs_review_not_broken() -> None:
+    link = LinkRef(
+        source_file=Path("README.md"),
+        line_number=1,
+        target="https://example.com/docs#setup",
+        is_external=True,
+    )
+    with (
+        patch(
+            "linkguard.checker._request_url",
+            return_value=_RequestResult(200, "https://example.com/docs", None),
+        ),
+        patch(
+            "linkguard.checker._fetch_anchor_lookup",
+            return_value=_AnchorLookup(None, reason="destination returned HTTP 403 to GET"),
+        ),
+    ):
+        result = check_external_link(link)
+
+    assert result.status == LinkStatus.REVIEW
+    assert result.permanent_redirect_code is None
+    assert "could not be confirmed" in result.message
+
+
+def test_non_html_fragment_only_needs_review_after_permanent_redirect() -> None:
+    direct = LinkRef(
+        source_file=Path("README.md"),
+        line_number=1,
+        target="https://example.com/manual.pdf#page=2",
+        is_external=True,
+    )
+    lookup = _AnchorLookup(None, reason="destination is not HTML", not_html=True)
+    with (
+        patch(
+            "linkguard.checker._request_url",
+            return_value=_RequestResult(200, "https://example.com/manual.pdf", None),
+        ),
+        patch("linkguard.checker._fetch_anchor_lookup", return_value=lookup),
+    ):
+        assert check_external_link(direct).status == LinkStatus.OK
+
+    moved = LinkRef(
+        source_file=Path("README.md"),
+        line_number=2,
+        target="https://example.com/old-manual.pdf#page=2",
+        is_external=True,
+    )
+    with (
+        patch(
+            "linkguard.checker._request_url",
+            return_value=_RequestResult(200, "https://example.com/manual.pdf", 308),
+        ),
+        patch("linkguard.checker._fetch_anchor_lookup", return_value=lookup),
+    ):
+        result = check_external_link(moved)
+
+    assert result.status == LinkStatus.REVIEW
+    assert result.permanent_redirect_code == 308
+
+
+def test_html_anchor_extraction_keeps_exact_ids_and_names() -> None:
+    anchors = _html_anchors(
+        b'<h2 id="Setup">Setup</h2><a name="legacy"></a><div id="user-content-guide"></div>',
+        "text/html; charset=utf-8",
+    )
+    assert anchors == {"Setup", "legacy", "user-content-guide"}
+    assert _html_anchors(b"%PDF-1.7", "application/pdf") is None
+
+
 def test_github_line_and_user_content_anchors(tmp_path: Path) -> None:
     (tmp_path / "guide.md").write_text("# Guide\n\n## Topic\n", encoding="utf-8")
     (tmp_path / "index.md").write_text(
@@ -113,3 +266,126 @@ def test_github_line_and_user_content_anchors(tmp_path: Path) -> None:
     assert statuses["missing.md#L10"] == LinkStatus.BROKEN
     assert statuses["guide.md#user-content-nope"] == LinkStatus.BROKEN
     assert statuses["guide.md#L10x"] == LinkStatus.BROKEN
+
+
+def _external_result(target: str, request: _RequestResult, lookup: _AnchorLookup):
+    link = LinkRef(source_file=Path("README.md"), line_number=1, target=target, is_external=True)
+    with (
+        patch("linkguard.checker._request_url", return_value=request),
+        patch("linkguard.checker._fetch_anchor_lookup", return_value=lookup) as fetch,
+    ):
+        return check_external_link(link), fetch
+
+
+def test_github_anchor_exemptions_do_not_apply_to_other_sites() -> None:
+    for fragment in ("L10", "user-content-top"):
+        result, _ = _external_result(
+            f"https://example.com/docs#{fragment}",
+            _RequestResult(200, "https://example.com/docs", None),
+            _AnchorLookup(set()),
+        )
+        assert result.status == LinkStatus.REVIEW
+
+    result, fetch = _external_result(
+        "https://github.com/example/repo/blob/main/README.md#L10",
+        _RequestResult(200, "https://github.com/example/repo/blob/main/README.md", None),
+        _AnchorLookup(set()),
+    )
+    assert result.status == LinkStatus.OK
+    fetch.assert_not_called()
+
+
+def test_text_fragment_directive_is_not_part_of_element_id() -> None:
+    result, _ = _external_result(
+        "https://example.com/docs#setup:~:text=some%20words",
+        _RequestResult(200, "https://example.com/docs", None),
+        _AnchorLookup({"setup"}),
+    )
+    assert result.status == LinkStatus.OK
+
+
+def test_user_content_fallback_is_github_only() -> None:
+    result, _ = _external_result(
+        "https://example.com/docs#setup",
+        _RequestResult(200, "https://example.com/docs", None),
+        _AnchorLookup({"user-content-setup"}),
+    )
+    assert result.status == LinkStatus.REVIEW
+
+    result, _ = _external_result(
+        "https://github.com/example/repo#setup",
+        _RequestResult(200, "https://github.com/example/repo", None),
+        _AnchorLookup({"user-content-setup"}),
+    )
+    assert result.status == LinkStatus.OK
+
+
+def test_html_meta_charset_is_used_when_header_omits_charset() -> None:
+    body = '<meta charset="windows-1252"><h2 id="café">Café</h2>'.encode("windows-1252")
+    assert _html_anchors(body, "text/html") == {"café"}
+
+
+def test_interrupted_anchor_fetch_needs_review_not_crash() -> None:
+    link = LinkRef(
+        source_file=Path("README.md"),
+        line_number=1,
+        target="https://example.com/docs#setup",
+        is_external=True,
+    )
+    response = MagicMock()
+    response.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"<html>")
+    opener = MagicMock()
+    opener.open.return_value = response
+    with (
+        patch(
+            "linkguard.checker._request_url",
+            return_value=_RequestResult(200, "https://example.com/docs", None),
+        ),
+        patch("linkguard.checker.urllib.request.build_opener", return_value=opener),
+    ):
+        result = check_external_link(link)
+
+    assert result.status == LinkStatus.REVIEW
+    assert "could not be confirmed" in result.message
+
+
+def test_anchor_from_a_different_get_destination_does_not_confirm() -> None:
+    result, fetch = _external_result(
+        "https://example.com/old#setup",
+        _RequestResult(200, "https://example.com/new", 301),
+        _AnchorLookup({"setup"}, final_url="https://example.com/other"),
+    )
+    assert result.status == LinkStatus.REVIEW
+    assert "landed at https://example.com/other" in result.message
+    fetch.assert_called_once_with("https://example.com/new#setup", 10.0)
+
+
+def test_head_non_html_fragment_skips_anchor_fetch_without_redirect() -> None:
+    result, fetch = _external_result(
+        "https://example.com/manual.pdf#page=2",
+        _RequestResult(
+            200,
+            "https://example.com/manual.pdf",
+            None,
+            content_type="application/pdf",
+        ),
+        _AnchorLookup(None, reason="destination returned HTTP 403 to GET"),
+    )
+    assert result.status == LinkStatus.OK
+    fetch.assert_not_called()
+
+
+def test_explicit_empty_redirect_fragment_is_not_restored() -> None:
+    result, fetch = _external_result(
+        "https://example.com/old#setup",
+        _RequestResult(
+            200,
+            "https://example.com/new",
+            301,
+            redirect_fragment="",
+        ),
+        _AnchorLookup(set()),
+    )
+    assert result.status == LinkStatus.REDIRECT
+    assert result.final_url == "https://example.com/new"
+    fetch.assert_not_called()
