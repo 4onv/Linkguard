@@ -1,6 +1,8 @@
 """Internal and external link verification logic."""
 
 import http.client
+import mimetypes
+import os.path
 import re
 import urllib.error
 import urllib.request
@@ -17,6 +19,10 @@ from linkguard.parser import extract_anchors, extract_links
 _SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", "dist", "build"}
 _USER_AGENT = f"linkguard-cli/{__version__} (+https://github.com/Aws-Abdulsattar/Linkguard)"
 _MAX_HTML_BYTES = 2_000_000
+# Only the built-in types, so that the result does not depend on the machine's own list.
+_MEDIA_TYPES = mimetypes.MimeTypes()
+# A page can be named after "node.js", whose type is an application type before Python 3.12.
+_PAGE_TYPES = ("text/", "application/javascript")
 
 
 @dataclass(frozen=True)
@@ -100,6 +106,34 @@ def _get_anchors(file_path: Path, cache: dict[Path, set[str]]) -> set[str]:
     return cache[resolved]
 
 
+def _markdown_source(route: Path) -> Path | None:
+    """Find the Markdown file behind a rendered route (``guide`` or ``guide.html``)."""
+    media_type = _MEDIA_TYPES.guess_type(route.name)[0]
+    is_asset = media_type is not None and not media_type.startswith(_PAGE_TYPES)
+    if is_asset or route.suffix.lower() in {".md", ".markdown"}:
+        return None
+    source = route.with_suffix(".md") if route.suffix.lower() == ".html" else Path(f"{route}.md")
+    # Path.is_file() raises before Python 3.14 when ".md" makes the name too long.
+    return source if os.path.isfile(source) else None
+
+
+def _folder_index(folder: Path) -> Path | None:
+    """Find the ``index.md`` whose headings an anchor on a link to a folder means."""
+    index = folder / "index.md"
+    # Path.is_file() raises before Python 3.14 for a locked folder or a name too long.
+    if not os.path.isfile(index) or os.path.isfile(f"{folder}.md"):
+        return None
+    try:
+        # GitHub shows the README for a folder.
+        has_readme = any(
+            entry.name.lower().partition(".")[0] == "readme" and os.path.isfile(entry)
+            for entry in folder.iterdir()
+        )
+    except OSError:
+        return None  # without a listing, a README cannot be ruled out
+    return None if has_readme else index
+
+
 def check_internal_link(
     link: LinkRef,
     root: Path,
@@ -118,11 +152,14 @@ def check_internal_link(
         target_path = link.source_file.parent / raw_path
 
     if not target_path.exists():
-        return CheckResult(
-            link=link,
-            status=LinkStatus.BROKEN,
-            message=f"Target does not exist: {target_path}",
-        )
+        source = _markdown_source(target_path)
+        if source is None:
+            return CheckResult(
+                link=link,
+                status=LinkStatus.BROKEN,
+                message=f"Target does not exist: {target_path}",
+            )
+        target_path = source
 
     # HTML treats #top (case-insensitive) as a document-top fragment.
     if anchor.lower() == "top":
@@ -139,6 +176,9 @@ def check_internal_link(
     # they resolve whenever the target file exists.
     if re.fullmatch(r"L\d+(?:-L\d+)?", anchor):
         return CheckResult(link=link, status=LinkStatus.OK)
+
+    if anchor and target_path.is_dir():
+        target_path = _folder_index(target_path) or target_path
 
     if anchor and target_path.is_file() and target_path.suffix.lower() in {".md", ".markdown"}:
         anchors = _get_anchors(target_path, anchor_cache)

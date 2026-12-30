@@ -34,6 +34,86 @@ def test_internal_links_and_anchors(tmp_path: Path) -> None:
     assert statuses["./nope.md"] == LinkStatus.BROKEN
 
 
+def test_rendered_routes_resolve_to_markdown_sources(tmp_path: Path) -> None:
+    docs = tmp_path / "docs"
+    (docs / "api").mkdir(parents=True)
+    (docs / "routing.md").write_text("# Dynamic Routes\n", encoding="utf-8")
+    (docs / "v1.2.md").write_text("# Notes\n", encoding="utf-8")
+    (docs / "api" / "index.md").write_text("# API\n", encoding="utf-8")
+    for folder in ("with-readme", "with-page", "no-index"):
+        (docs / folder).mkdir()
+    for index in ("with-readme/index.md", "with-page/index.md"):
+        (docs / index).write_text("# Index\n", encoding="utf-8")
+    # ".md" makes this name too long for a file.
+    long_folder = "a" * 253
+    for folder in ("api/readme-assets", long_folder):
+        (docs / folder).mkdir()
+    (docs / long_folder / "index.md").write_text("# API\n", encoding="utf-8")
+    for page in ("with-readme/Readme.md", "with-page.md"):
+        (docs / page).write_text("# Setup\n", encoding="utf-8")
+    (docs / "drafts.md").mkdir()
+    (docs / "guide.md.md").write_text("# Guide\n", encoding="utf-8")
+    (docs / "node.js.md").write_text("# Node.js\n", encoding="utf-8")
+    assets = ["logo.png", "manual.pdf", "release.zip", "demo.mp4"]
+    for asset in assets:
+        (docs / f"{asset}.md").write_text("# Asset\n", encoding="utf-8")
+    long_name = "n" * 253  # a valid file name that is too long with ".md"
+    ok = [
+        "./routing",
+        "./routing#dynamic-routes",
+        "routing.html",
+        "routing.html?plain=1#dynamic-routes",
+        "routing.HTML#dynamic-routes",
+        "/docs/routing",
+        "v1.2",
+        "v1.2.html#notes",
+        "node.js",
+        "api",
+        "api/",
+        "api/index.html#api",
+        "api#api",
+        "api/#api",
+        "/docs/api/#api",
+        f"{long_folder}#api",
+        # Another page can stand for these folders, so their anchors are not checked.
+        "with-readme#setup",
+        "with-page#setup",
+        "no-index#setup",
+    ]
+    broken = {
+        "./routing#missing": "Missing heading anchor #missing in routing.md",
+        "routing.html#missing": "Missing heading anchor #missing in routing.md",
+        "routing.HTML#missing": "Missing heading anchor #missing in routing.md",
+        "api#missing": "Missing heading anchor #missing in index.md",
+        "api/#missing": "Missing heading anchor #missing in index.md",
+        f"{long_folder}#missing": "Missing heading anchor #missing in index.md",
+        "./nope": f"Target does not exist: {docs / 'nope'}",
+        "nope.html": f"Target does not exist: {docs / 'nope.html'}",
+        "routing.htm": f"Target does not exist: {docs / 'routing.htm'}",
+        "drafts": f"Target does not exist: {docs / 'drafts'}",
+        "guide.md": f"Target does not exist: {docs / 'guide.md'}",
+        **{asset: f"Target does not exist: {docs / asset}" for asset in assets},
+        long_name: f"Target does not exist: {docs / long_name}",
+    }
+    (docs / "start.md").write_text(
+        "".join(f"[link]({target})\n\n" for target in [*ok, *broken]), encoding="utf-8"
+    )
+
+    results = run_checks(tmp_path, internal_only=True)
+    assert [r.link.target for r in results if r.status == LinkStatus.OK] == ok
+    assert {r.link.target: r.message for r in results if r.status == LinkStatus.BROKEN} == broken
+
+
+def test_folder_that_cannot_be_listed_leaves_its_anchor_unchecked(tmp_path: Path) -> None:
+    (tmp_path / "api").mkdir()
+    (tmp_path / "api" / "index.md").write_text("# API\n", encoding="utf-8")
+    (tmp_path / "start.md").write_text("[API](api#api)\n[Setup](api#setup)\n", encoding="utf-8")
+
+    with patch.object(Path, "iterdir", side_effect=PermissionError(13, "Permission denied")):
+        results = run_checks(tmp_path, internal_only=True)
+    assert [r.status for r in results] == [LinkStatus.OK, LinkStatus.OK]
+
+
 def test_top_anchor_is_valid_without_matching_heading(tmp_path: Path) -> None:
     (tmp_path / "guide.md").write_text("# Guide\n", encoding="utf-8")
     (tmp_path / "README.md").write_text(
