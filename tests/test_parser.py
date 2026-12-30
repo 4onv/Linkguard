@@ -1,5 +1,6 @@
 """Tests for Markdown link and anchor parsing."""
 
+import time
 from pathlib import Path
 
 import pytest
@@ -294,6 +295,93 @@ def test_multiline_labels_keep_line_numbers_and_following_links() -> None:
 def test_labels_do_not_span_blocks(boundary: str) -> None:
     md = f"[start\n{boundary}\nend](no.md) [yes](yes.md)"
     assert [link.target for link in extract_links(Path("README.md"), md)] == ["yes.md"]
+
+
+@pytest.mark.parametrize(
+    "markdown",
+    [
+        "| Key | Does |\n| --- | --- |\n| ` | x |\n| b | [g](a.md) |\n| ` | y |",
+        "Key | Does\n--- | ---\n` | x\nb | [g](a.md)\n` | y",
+        "> | Key | Does |\n> | --- | --- |\n> | ` | [g](a.md) |\n> | ` | y |",
+        "| Key | Does |\n| --- | --- |\n| ``x`` | [g](a.md) |\n| ``y`` | z |",
+        "Press ``x`` or see\n[g](a.md) and\npress ``y``.",
+        "Press ``x``, see [g](a.md), press ``y``.",
+        "Press `` ` `` or see [g](a.md) and `z`.",
+        "A \\` here, [g](a.md) and `z`.",
+        "A \\` here, [g](a.md) and \\`.",
+        "A \\``x` here, [g](a.md) and `z`.",
+        "Run ``x` or see [g](a.md).",
+    ],
+    ids=[
+        "table",
+        "table without outer pipes",
+        "quoted table",
+        "double backticks in a table",
+        "double backticks in a paragraph",
+        "double backticks on a line",
+        "code that holds a backtick",
+        "escaped backtick",
+        "two escaped backticks",
+        "code after an escaped backtick",
+        "backticks that open no code",
+    ],
+)
+def test_links_between_backticks_are_checked(markdown: str) -> None:
+    assert [link.target for link in extract_links(Path("doc.md"), markdown)] == ["a.md"]
+
+
+@pytest.mark.parametrize(
+    "markdown",
+    [
+        "``see [g](a.md)``",
+        "``a ` [g](a.md) b``",
+        "`a\n[g](a.md) b`",
+        "``a\n[g](a.md) ` b``",
+        "An escaped backslash \\\\`[g](a.md)`.",
+        "`a\n| [g](a.md) b`",
+    ],
+)
+def test_links_inside_code_spans_are_skipped(markdown: str) -> None:
+    assert extract_links(Path("doc.md"), markdown) == []
+
+
+@pytest.mark.parametrize(
+    ("markdown", "targets"),
+    [
+        ("\\` <!-- [g](a.md) --> \\`", []),
+        ("``x` <!-- [g](a.md) --> `y``", []),
+        ("``x` <!-- [g](a.md) --> `", []),
+        ("`<!--` [g](a.md) `-->`", ["a.md"]),
+        ("`` ` <!-- `` [g](a.md)", ["a.md"]),
+    ],
+)
+def test_comments_and_code_spans_follow_the_same_backticks(
+    markdown: str, targets: list[str]
+) -> None:
+    assert [link.target for link in extract_links(Path("doc.md"), markdown)] == targets
+
+
+def test_unmatched_backtick_runs_are_read_quickly() -> None:
+    md = " ".join("`" * length for length in range(1, 801)) + " [g](a.md)"
+    start = time.perf_counter()
+    assert [link.target for link in extract_links(Path("doc.md"), md)] == ["a.md"]
+    assert time.perf_counter() - start < 2
+
+
+@pytest.mark.parametrize(
+    "above",
+    [
+        "a | b\n--- | ---\nx | y\n## Next",
+        "a | b\n--- | ---\nx | y\n***",
+        "> a | b\n> --- | ---\n> x | y",
+        "a | b\n--- | ---\nx | y\n```\ncode\n```",
+        "a | b\n---",
+    ],
+    ids=["heading", "rule", "quote", "fence", "no table"],
+)
+def test_labels_wrap_below_a_table(above: str) -> None:
+    md = f"{above}\nSee [the\n| guide](a.md)"
+    assert [link.target for link in extract_links(Path("doc.md"), md)] == ["a.md"]
 
 
 def test_nested_label_exclusions() -> None:

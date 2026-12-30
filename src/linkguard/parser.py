@@ -53,7 +53,13 @@ _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
 _SETEXT_RE = re.compile(r"^\s{0,3}(=+|-+)\s*$")
 # The info string after a backtick fence cannot hold a backtick: "```code```" is inline code.
 _FENCE_RE = re.compile(r"^\s*(?P<marker>`{3,}(?!.*`)|~{3,})(?P<info>.*)$")
-_INLINE_CODE_RE = re.compile(r"`[^`]+`")
+# A code span ends at the next run of as many backticks as it started with. Escapes and runs that
+# open no span match too, without "span", so that a search never starts in the middle of one.
+# Possessive, so a run without a partner is passed over once instead of once per character.
+_INLINE_CODE_RE = re.compile(
+    r"\\[\\`]|(?P<ticks>`++)"
+    r"(?P<span>[^`]++(?:(?!(?P=ticks)(?!`))`++[^`]++)*+(?P=ticks)(?!`))?"
+)
 # Resolve images before links so a badge can mix inline and reference targets.
 _HEADING_TARGET = rf"(?:(?P<inline>{_DESTINATION})|\[(?P<ref>{_LINK_LABEL})\])"
 _HEADING_IMAGE_RE = re.compile(
@@ -110,6 +116,24 @@ def _reference_label(label: str) -> str:
     return " ".join(label.split()).casefold()
 
 
+def _split_code_spans(text: str) -> list[str]:
+    """Split into plain text and code spans, which take turns. The first part is plain text."""
+    parts = []
+    end = 0
+    for match in _INLINE_CODE_RE.finditer(text):
+        if match["span"]:
+            parts += [text[end : match.start()], match[0]]
+            end = match.end()
+    return [*parts, text[end:]]
+
+
+def _without_code_spans(text: str) -> str:
+    """Remove code spans but keep their line breaks."""
+    parts = _split_code_spans(text)
+    parts[1::2] = ["\n" * code.count("\n") for code in parts[1::2]]
+    return "".join(parts)
+
+
 def slugify_heading(heading: str, *, definitions: dict[str, str] | None = None) -> str:
     """Convert a heading to a GitHub-style slug, checking references when given a document."""
 
@@ -126,7 +150,7 @@ def slugify_heading(heading: str, *, definitions: dict[str, str] | None = None) 
     text = _HEADING_IMAGE_RE.sub(visible, heading)
     text = _HEADING_LINK_RE.sub(visible, text)
     # Leave code spans literal, including any apparent tags, entities and underscores.
-    parts = re.split(f"({_INLINE_CODE_RE.pattern})", text)
+    parts = _split_code_spans(text)
     for i in range(0, len(parts), 2):
         plain = _HEADING_TAG_RE.sub("", parts[i])
         parts[i] = html.unescape(_EMPHASIS_RE.sub(r"\2", plain))
@@ -389,7 +413,7 @@ def extract_anchors(markdown_text: str) -> set[str]:
             previous = ""
             continue
         anchors.update(match.group(1).lower() for match in _ATTR_ID_RE.finditer(line))
-        html_lines.append(_INLINE_CODE_RE.sub("", line))
+        html_lines.append(_without_code_spans(line))
         footnote = _FOOTNOTE_DEF_RE.match(line)
         if footnote:
             anchors.add(f"fn:{footnote.group(1).lower()}")
@@ -449,16 +473,11 @@ def _strip_html_comments(markdown_text: str) -> str:
                 in_comment = False
                 i = end + 3
             else:
-                if line[i] == "`":
-                    tick_end = i
-                    while tick_end < n and line[tick_end] == "`":
-                        tick_end += 1
-                    ticks = line[i:tick_end]
-                    close = line.find(ticks, tick_end)
-                    if close != -1:
-                        result.append(line[i : close + len(ticks)])
-                        i = close + len(ticks)
-                        continue
+                code = _INLINE_CODE_RE.match(line, i)
+                if code:
+                    result.append(code[0])
+                    i = code.end()
+                    continue
                 if line.startswith("<!--", i):
                     in_comment = True
                     i += 4
@@ -474,6 +493,8 @@ def _strip_html_comments(markdown_text: str) -> str:
 _LIST_MARKER_RE = re.compile(r"^( *)(?:[-+*]|[0-9]{1,9}[.)]) +")
 _ANCHOR_LIST_MARKER_RE = re.compile(r"( *)(?:[-+*]|[0-9]{1,9}[.)])(?: +|$)")
 _THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})$")
+# The row below a table's header, such as "| --- | :-: |". The outer pipes are optional.
+_TABLE_DELIMITER_RE = re.compile(r"^\|?(?: *:?-+:? *\|)+(?: *:?-+:?)? *$")
 
 
 def _thematic_suffix_range(line: str) -> tuple[int, int] | None:
@@ -570,7 +591,7 @@ def _reference_definitions(lines: Iterable[tuple[int, str]]) -> dict[str, str]:
     """Resolve references anywhere in the document, including after their use."""
     definitions: dict[str, str] = {}
     for _, line in lines:
-        cleaned = _INLINE_CODE_RE.sub("", line)
+        cleaned = _without_code_spans(line)
         definition = _REFERENCE_DEF_RE.match(cleaned)
         if definition:
             label = _reference_label(definition.group(1))
@@ -579,30 +600,47 @@ def _reference_definitions(lines: Iterable[tuple[int, str]]) -> dict[str, str]:
     return definitions
 
 
+def _starts_table(row: str, below: str) -> bool:
+    """Whether `row` is a table header: the row below it has a delimiter for each of its cells."""
+
+    def columns(text: str) -> int:
+        return len(re.findall(r"(?<!\\)\|", text.strip().removeprefix("|").removesuffix("|")))
+
+    return _TABLE_DELIMITER_RE.match(below) is not None and columns(row) == columns(below)
+
+
 def _inline_lines(lines: list[tuple[int, str]]) -> Iterator[tuple[int, str, bool]]:
-    """Strip code spans within each paragraph, preserving the original line numbers."""
+    """Strip code spans within each paragraph, preserving the original line numbers.
+
+    A table row is a paragraph of its own, because nothing in it runs on to the next row.
+    """
     paragraph: list[str] = []
     first = 0
+    in_table = False
 
     def flush() -> Iterator[tuple[int, str, bool]]:
-        text = _INLINE_CODE_RE.sub(lambda m: "\n" * m[0].count("\n"), "\n".join(paragraph))
+        text = _without_code_spans("\n".join(paragraph))
         for offset, cleaned in enumerate(text.split("\n")):
             yield first + offset, cleaned, offset == 0
         paragraph.clear()
 
-    for number, line in lines:
-        separate = (
-            _HEADING_RE.match(line)
-            or _THEMATIC_BREAK_RE.match(line)
-            or _SETEXT_RE.match(line)
-            or _REFERENCE_DEF_RE.match(line)
-        )
-        if paragraph and (
-            number != first + len(paragraph)  # blank line or skipped code block
-            or separate
+    for index, (number, line) in enumerate(lines):
+        above_number, above = lines[index - 1] if index else (0, "")
+        new_block = (
+            number != above_number + 1  # blank line or skipped code block
             or _LIST_MARKER_RE.match(line)
-            or line.lstrip().startswith(">") != paragraph[-1].lstrip().startswith(">")
-        ):
+            or line.lstrip().startswith(">") != above.lstrip().startswith(">")
+        )
+        heading_or_rule = _HEADING_RE.match(line) or _THEMATIC_BREAK_RE.match(line)
+        if new_block or heading_or_rule:
+            in_table = False
+        if not in_table and index + 1 < len(lines) and lines[index + 1][0] == number + 1:
+            row = _LIST_MARKER_RE.sub("", line.lstrip(" >"))
+            in_table = _starts_table(row, lines[index + 1][1].lstrip(" >"))
+        separate = (
+            in_table or heading_or_rule or _SETEXT_RE.match(line) or _REFERENCE_DEF_RE.match(line)
+        )
+        if paragraph and (new_block or separate):
             yield from flush()
         if not paragraph:
             first = number
