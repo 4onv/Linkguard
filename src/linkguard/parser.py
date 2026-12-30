@@ -38,6 +38,16 @@ _QUOTE_INDENT_RE = re.compile(r"^[ >\t]+")
 _COMMENT_BLOCK_RE = re.compile(r" {0,3}<!--")
 # Inside these blocks "<!--" is plain text, up to the closing tag.
 _RAW_TEXT_OPEN_RE = re.compile(r" {0,3}<(script|style|pre|textarea)(?=[\s>]|$)", re.IGNORECASE)
+# CommonMark type-6 block tags may begin on an incomplete start-tag line.
+# Other HTML tags require a complete tag on the first line (type 7).
+_HTML_TAG_START_RE = re.compile(
+    r" {0,3}<(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|"
+    r"colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|"
+    r"frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|"
+    r"nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|"
+    r"th|thead|title|tr|track|ul)(?=[\s>]|/>|$)",
+    re.IGNORECASE,
+)
 _RAW_TEXT_CLOSE_RE = re.compile(r"</(?:script|style|pre|textarea)>", re.IGNORECASE)
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
 _SETEXT_RE = re.compile(r"^\s{0,3}(=+|-+)\s*$")
@@ -154,6 +164,19 @@ class _AnchorParser(HTMLParser):
                 self.anchors.add(value.lower())
 
 
+def _tag_quote(text: str, quote: str = "") -> str | None:
+    """Track a start tag across lines; None means the unquoted closing > was seen."""
+    for char in text:
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in "\"'":
+            quote = char
+        elif char == ">":
+            return None
+    return quote
+
+
 def _anchor_lines(lines: Iterable[str]) -> Iterator[tuple[str, str | None]]:
     """Yield raw lines and their blockquote content; blank fenced lines separate headings.
 
@@ -163,6 +186,14 @@ def _anchor_lines(lines: Iterable[str]) -> Iterator[tuple[str, str | None]]:
     fence_depth = 0
     comment_depth: int | None = None
     raw_depth: int | None = None
+    raw_indent = 0
+    list_indents: dict[int, list[int]] = {}
+    paragraphs: set[int] = set()
+    reference_only: set[int] = set()
+    empty_items: dict[int, int] = {}
+    attribute_quote: str | None = None
+    attribute_depth = 0
+    attribute_indent = 0
     for line in lines:
         # Keep each prefix boundary: '>' inside an open fence is code, not another quote.
         # Expand only indentation, not a tab within the heading text itself.
@@ -173,6 +204,28 @@ def _anchor_lines(lines: Iterable[str]) -> Iterator[tuple[str, str | None]]:
         while marker := _QUOTE_MARKER_RE.match(quoted, offsets[-1]):
             offsets.append(marker.end())
         depth = len(offsets) - 1
+        relative = quoted[offsets[-1] :].expandtabs(4)
+        indent = len(relative) - len(relative.lstrip(" "))
+        for previous_depth in list(list_indents):
+            if previous_depth > depth:
+                del list_indents[previous_depth]
+                paragraphs.discard(previous_depth)
+                reference_only.discard(previous_depth)
+                empty_items.pop(previous_depth, None)
+        if attribute_quote is not None and depth >= attribute_depth:
+            attribute_line = quoted[offsets[attribute_depth] :].expandtabs(4)
+            attribute_line_indent = len(attribute_line) - len(attribute_line.lstrip(" "))
+            if (
+                attribute_line.strip()
+                and attribute_line_indent >= attribute_indent
+                and (
+                    attribute_quote or not _COMMENT_BLOCK_RE.match(attribute_line, attribute_indent)
+                )
+            ):
+                attribute_quote = _tag_quote(attribute_line, attribute_quote)
+                yield line, None
+                continue
+        attribute_quote = None
         if comment_depth is not None and depth >= comment_depth:
             # Nothing in a comment block renders, so fences there never open.
             _, closed, rest = line.partition("-->")
@@ -183,27 +236,133 @@ def _anchor_lines(lines: Iterable[str]) -> Iterator[tuple[str, str | None]]:
             continue
         comment_depth = None
         if raw_depth is not None and depth >= raw_depth:
-            if _RAW_TEXT_CLOSE_RE.search(line):
-                raw_depth = None
-            yield line, None
-            continue
+            raw_line = quoted[offsets[raw_depth] :].expandtabs(4)
+            raw_line_indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if not raw_line.strip() or raw_line_indent >= raw_indent:
+                if _RAW_TEXT_CLOSE_RE.search(line):
+                    raw_depth = None
+                yield line, None
+                continue
         raw_depth = None
         if fence.is_open and depth < fence_depth:
             # Leaving the quote also ends any still-open fence inside it.
             fence = _FenceTracker()
+        # Prune exited list containers before a new fence or blockquote can
+        # return early. Lines inside an already-open literal block are not
+        # list markers or container transitions.
+        exited = False
+        lazy = False
         if not fence.is_open:
             fence_depth = depth
+            # Only active state needs inspection. Quote prefixes before the
+            # deepest level are short slices, not the entire remaining line.
+            for level in sorted(list_indents.keys() | paragraphs):
+                if level > depth:
+                    continue
+                part = relative if level == depth else quoted[offsets[level] : offsets[level + 1]]
+                if not part.strip():
+                    if level in empty_items:
+                        stack = list_indents.get(level, [])
+                        if stack and stack[-1] == empty_items[level]:
+                            stack.pop()
+                        del empty_items[level]
+                    continue
+                empty_items.pop(level, None)
+                part_indent = len(part) - len(part.lstrip(" "))
+                stack = list_indents.get(level, [])
+                while stack and part_indent < stack[-1]:
+                    # Unindented paragraph continuation is lazy inside a list.
+                    # A new block, including another list item, ends it.
+                    parent = stack[-2] if len(stack) > 1 else 0
+                    block = part[parent:] if part_indent >= parent else part
+                    if level == depth and level in paragraphs and not _anchor_block_start(block):
+                        lazy = True
+                        break
+                    stack.pop()
+                    if level == depth:
+                        exited = True
+                if level < depth:
+                    paragraphs.discard(level)
+                    reference_only.discard(level)
         candidate = quoted[offsets[fence_depth] :]
         if fence_depth and candidate.startswith("    "):
             covered = fence.is_open
         else:
             covered = fence.covers(candidate)
         if covered:
+            paragraphs.discard(depth)
+            reference_only.discard(depth)
             yield "", ""
             continue
-        opening = _RAW_TEXT_OPEN_RE.match(quoted, offsets[-1])
-        if opening and not _RAW_TEXT_CLOSE_RE.search(quoted, opening.end()):
+        indents = list_indents.setdefault(depth, [])
+        if lazy:
+            reference_only.discard(depth)
+            yield line, quoted[offsets[-1] :] if depth else line
+            continue
+        text_end = len(relative.rstrip())
+        if text_end:
+            container = indents[-1] if indents else 0
+            thematic_range = _thematic_suffix_range(relative)
+            while (
+                (marker := _ANCHOR_LIST_MARKER_RE.match(relative, container))
+                and len(marker[1]) < 4
+                and (
+                    thematic_range is None
+                    or not thematic_range[0] <= container + len(marker[1]) <= thematic_range[1]
+                )
+            ):
+                token = marker[0].strip()
+                empty = marker.end() >= text_end
+                # Empty items and ordered lists starting other than 1 cannot
+                # interrupt a paragraph, unless a list item was just exited.
+                if (
+                    (empty or (token[0].isdigit() and int(token[:-1]) != 1))
+                    and depth in paragraphs
+                    and not exited
+                ):
+                    break
+                container = container + len(marker[1]) + len(token) + 1 if empty else marker.end()
+                indents.append(container)
+                if empty:
+                    empty_items[depth] = container
+                paragraphs.discard(depth)
+                reference_only.discard(depth)
+        container = indents[-1] if indents else 0
+        opening = _RAW_TEXT_OPEN_RE.match(relative, container)
+        if opening and not _RAW_TEXT_CLOSE_RE.search(relative, opening.end()):
             raw_depth = depth
+            raw_indent = container
+        content = relative[container:]
+        if (
+            not content.strip()
+            or opening
+            or _HTML_TAG_START_RE.match(content)
+            or _COMMENT_BLOCK_RE.match(content)
+            or _HEADING_RE.match(content)
+            # A reference-only paragraph has no text for a setext underline.
+            or (_SETEXT_RE.match(content) and depth in paragraphs and depth not in reference_only)
+            or _THEMATIC_BREAK_RE.match(content)
+        ):
+            paragraphs.discard(depth)
+            reference_only.discard(depth)
+        elif indent - container < 4 or depth in paragraphs:
+            if _REFERENCE_DEF_RE.match(content) and (
+                depth not in paragraphs or depth in reference_only
+            ):
+                reference_only.add(depth)
+            else:
+                reference_only.discard(depth)
+            paragraphs.add(depth)
+        tag = _HTML_TAG_START_RE.match(relative, container)
+        if (
+            raw_depth is None
+            and tag
+            and (attribute_quote := _tag_quote(relative[tag.end() :])) is not None
+        ):
+            attribute_depth = depth
+            attribute_indent = container
+            yield line, None
+            continue
         start = _COMMENT_BLOCK_RE.match(quoted, offsets[-1])
         if start and "-->" not in quoted[start.end() - 2 :]:
             comment_depth = depth
@@ -312,8 +471,46 @@ def _strip_html_comments(markdown_text: str) -> str:
     return "\n".join(out_lines)
 
 
-_LIST_MARKER_RE = re.compile(r"^( *)(?:[-+*]|\d{1,9}[.)]) +")
+_LIST_MARKER_RE = re.compile(r"^( *)(?:[-+*]|[0-9]{1,9}[.)]) +")
+_ANCHOR_LIST_MARKER_RE = re.compile(r"( *)(?:[-+*]|[0-9]{1,9}[.)])(?: +|$)")
 _THEMATIC_BREAK_RE = re.compile(r"^ {0,3}(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})$")
+
+
+def _thematic_suffix_range(line: str) -> tuple[int, int] | None:
+    """Return the first and last eligible thematic markers of a line suffix."""
+    end = len(line.rstrip(" "))
+    if not end or line[end - 1] not in "-*_":
+        return None
+    token = line[end - 1]
+    count = 0
+    first = last = None
+    for index in range(end - 1, -1, -1):
+        char = line[index]
+        if char == token:
+            count += 1
+            if count == 3:
+                last = index
+            if count >= 3:
+                first = index
+        elif char != " ":
+            break
+    if first is None or last is None:
+        return None
+    return first, last
+
+
+def _anchor_block_start(content: str) -> bool:
+    """Whether a dedented line starts a block rather than lazy paragraph text."""
+    return bool(
+        _HEADING_RE.match(content)
+        or _THEMATIC_BREAK_RE.match(content)
+        or _FENCE_RE.match(content)
+        or _QUOTE_MARKER_RE.match(content)
+        or _RAW_TEXT_OPEN_RE.match(content)
+        or _HTML_TAG_START_RE.match(content)
+        or _COMMENT_BLOCK_RE.match(content)
+        or _ANCHOR_LIST_MARKER_RE.match(content)
+    )
 
 
 def _link_content_lines(lines: list[str]) -> Iterator[tuple[int, str]]:

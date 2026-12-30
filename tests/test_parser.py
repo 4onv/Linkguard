@@ -717,3 +717,215 @@ def test_raw_text_block_has_no_markdown_headings(body):
 
 def test_html_anchor_inside_pre_block_still_counts():
     assert extract_anchors('<pre>\n<a id="kept"></a>\n</pre>\n') == {"kept"}
+
+
+@pytest.mark.parametrize("tag", ["script", "style", "pre", "textarea"])
+def test_unclosed_raw_text_ends_with_list_item(tag):
+    markdown = f"- item\n  <{tag}>\n  ## Hidden\n\n## After\n"
+    assert extract_anchors(markdown) == {"after"}
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_multiline_quoted_attribute_comment_marker_is_literal(quote):
+    markdown = f"<div title={quote}first\n<!--\nsecond{quote}>\n</div>\n\n## After\n"
+    assert extract_anchors(markdown) == {"after"}
+
+
+def test_blank_line_does_not_end_raw_text_in_same_list_item():
+    markdown = "- item\n  <pre>\n\n  ## Hidden\n  </pre>\n\n## After\n"
+    assert extract_anchors(markdown) == {"after"}
+
+
+def test_comment_after_multiline_attribute_still_hides_heading():
+    markdown = '<div title="first\n<!--\nsecond">\n</div>\n\n<!--\n## Hidden\n-->\n## After\n'
+    assert extract_anchors(markdown) == {"after"}
+
+
+def test_indented_raw_text_outside_list_stays_open():
+    markdown = "  <pre>\n\n## Hidden\n</pre>\n\n## After\n"
+    assert extract_anchors(markdown) == {"after"}
+
+
+@pytest.mark.parametrize("prefix", ["", "> "])
+def test_quote_like_line_inside_list_raw_text_is_not_a_heading(prefix):
+    markdown = "\n".join(
+        prefix + line for line in ["- item", "  <pre>", "  > ## Hidden", "  </pre>"]
+    )
+    assert extract_anchors(markdown + "\n\n## After\n") == {"after"}
+
+
+@pytest.mark.parametrize(
+    "opening", ['<div title="first', '<tag attr="x', '- item\n  <div title="first']
+)
+def test_blank_line_ends_unfinished_html_attribute_block(opening):
+    assert extract_anchors(opening + "\n\n## After\n") == {"after"}
+
+
+def test_list_dedent_ends_unfinished_html_attribute_without_blank():
+    assert extract_anchors('- item\n  <div title="first\n## After\n') == {"after"}
+
+
+@pytest.mark.parametrize("opening", ["<div", '<div title="x"'])
+def test_multiline_attribute_starts_on_later_tag_line(opening):
+    markdown = f'{opening}\n data-info="first\n<!--\nsecond">\n</div>\n\n## After\n'
+    assert extract_anchors(markdown) == {"after"}
+
+
+def test_list_dedent_comment_is_not_part_of_attribute():
+    markdown = '- item\n  <div x="one\n<!--\n  two">\n\n## After\n'
+    assert extract_anchors(markdown) == set()
+
+
+@pytest.mark.parametrize("opening", ['<tag attr="x', "<tag"])
+def test_incomplete_nonblock_tag_does_not_hide_heading(opening):
+    assert extract_anchors(opening + "\n## After\n") == {"after"}
+
+
+def test_inline_tag_does_not_protect_block_comment():
+    markdown = '<span title="first\n<!--\nsecond">text</span>\n\n## After\n'
+    assert extract_anchors(markdown) == set()
+
+
+@pytest.mark.parametrize("block", ["```\ncode\n```", "> quote", ">", "~~~\n- literal\n~~~"])
+def test_top_level_block_exits_list_before_raw_html(block):
+    markdown = f"- item\n\n{block}\n\n  <pre>\n## Hidden\n</pre>\n\n## After\n"
+    assert extract_anchors(markdown) == {"after"}
+
+
+@pytest.mark.parametrize("marker", ["2.", "2)", "10.", "0002."])
+def test_ordered_marker_cannot_interrupt_paragraph_before_raw_html(marker):
+    markdown = f"paragraph\n{marker} <pre>\n   ## Visible\n\n## After\n"
+    assert extract_anchors(markdown) == {"visible", "after"}
+
+
+@pytest.mark.parametrize(
+    "before,marker",
+    [
+        ("paragraph\n\n", "2."),
+        ("paragraph\n", "1."),
+        ("1. item\n", "2."),
+        ("1) item\n", "2)"),
+        ("1. item\n", "2)"),
+        ("- item\n", "2."),
+        (" 1. item\n", "2."),
+        ("## Title\n", "2."),
+    ],
+)
+def test_ordered_marker_can_start_after_block_or_continue_list(before, marker):
+    markdown = f"{before}{marker} <pre>\n   ## Hidden\n\n## After\n"
+    expected = {"after", "title"} if before.startswith("##") else {"after"}
+    assert extract_anchors(markdown) == expected
+
+
+def test_ordered_marker_paragraph_context_inside_blockquote():
+    markdown = "> paragraph\n> 2. <pre>\n>    ## Visible\n\n## After\n"
+    assert extract_anchors(markdown) == {"visible", "after"}
+
+
+def test_ordered_marker_paragraph_context_inside_list():
+    markdown = "- paragraph\n  2. <pre>\n  ## Visible\n\n## After\n"
+    assert extract_anchors(markdown) == {"visible", "after"}
+
+
+def test_ordered_marker_can_start_nested_list_after_blank():
+    markdown = "- paragraph\n\n  2. <pre>\n     ## Hidden\n\n## After\n"
+    assert extract_anchors(markdown) == {"after"}
+
+
+@pytest.mark.parametrize("before, expected", [("paragraph\n", set()), ("paragraph\n\n", {"after"})])
+def test_ordered_marker_paragraph_context_for_multiline_attribute(before, expected):
+    markdown = before + '2. <div title="first\n   <!--\n   second">\n\n## After\n'
+    assert extract_anchors(markdown) == expected
+
+
+@pytest.mark.parametrize(
+    "prefix", ["paragraph\n[x]: target\n", "[x]: target\n", "[x]: target\n[y]: target\n"]
+)
+def test_reference_like_lines_do_not_interrupt_paragraph(prefix):
+    assert extract_anchors(prefix + "2. <pre>\n   ## Visible\n\n## After\n") == {"visible", "after"}
+
+
+def test_blank_line_after_definition_allows_ordered_list():
+    markdown = "[x]: target\n\n2. <pre>\n   ## Hidden\n\n## After\n"
+    assert extract_anchors(markdown) == {"after"}
+
+
+@pytest.mark.parametrize("lazy", ["lazy", "  lazy", "[x]: target"])
+def test_lazy_list_paragraph_before_raw_html(lazy):
+    assert extract_anchors(f"- item\n{lazy}\n  <pre>\n# After\n") == {"after"}
+
+
+@pytest.mark.parametrize("lazy", ["lazy", "  lazy"])
+def test_lazy_list_paragraph_before_multiline_attribute(lazy):
+    markdown = f'- item\n{lazy}\n  <div x="open\n<!--\nsecond">\n\n## After\n'
+    assert extract_anchors(markdown) == set()
+
+
+@pytest.mark.parametrize("marker,indent", [("-", 2), ("+", 2), ("*", 2), ("2.", 3), ("1)", 3)])
+def test_bare_list_marker_tracks_raw_html_indent(marker, indent):
+    markdown = marker + "\n" + " " * indent + "<pre>\n# After\n"
+    assert extract_anchors(markdown) == {"after"}
+
+
+@pytest.mark.parametrize("marker", ["٢.", "２.", "२."])
+def test_non_ascii_ordered_digits_are_prose(marker):
+    markdown = f"{marker} <pre>\n   ## Visible\n\n## After\n"
+    assert extract_anchors(markdown) == {"visible", "after"}
+
+
+def test_lazy_list_paragraph_ends_at_top_level_block():
+    markdown = "- item\nlazy\n```\ncode\n```\n  <pre>\n## Hidden\n</pre>\n\n## After\n"
+    assert extract_anchors(markdown) == {"after"}
+
+
+def test_deep_blockquote_does_not_change_heading():
+    assert extract_anchors("> " * 32000 + "## Visible\n\n## After\n") == {"visible", "after"}
+
+
+def test_non_ascii_ordered_digits_do_not_change_link_code_indent():
+    unicode_prose = "٢. item\n\n    [hidden](missing.md)\n\n[real](real.md)"
+    ascii_list = "2. item\n\n    [visible](valid.md)\n\n[real](real.md)"
+    assert [link.target for link in extract_links(Path("README.md"), unicode_prose)] == ["real.md"]
+    assert [link.target for link in extract_links(Path("README.md"), ascii_list)] == [
+        "valid.md",
+        "real.md",
+    ]
+
+
+def test_nested_lazy_list_paragraph_keeps_inner_indent():
+    markdown = "- item\n  - nested\nlazy\n    <pre>\n  # Hidden\n\n# After\n"
+    assert extract_anchors(markdown) == {"hidden", "after"}
+
+
+@pytest.mark.parametrize("marker,indent", [("-", 2), ("2.", 3)])
+def test_blank_line_after_bare_list_marker_ends_empty_item(marker, indent):
+    markdown = marker + "\n\n" + " " * indent + "<pre>\n# After\n"
+    assert extract_anchors(markdown) == set()
+
+
+def test_single_hyphen_after_reference_only_paragraph_is_text():
+    markdown = "[x]: target\n-\n2. <pre>\n   ## Visible\n\n## After\n"
+    assert {"visible", "after"} <= extract_anchors(markdown)
+
+
+def test_two_single_hyphens_after_reference_only_paragraph_not_empty_list():
+    markdown = "[x]: target\n-\n-\n  <pre>\n# After\n"
+    assert "after" not in extract_anchors(markdown)
+
+
+def test_standalone_equals_keeps_paragraph_before_bare_ordered_marker():
+    assert "after" not in extract_anchors("=\n1.\n   <pre>\n# After\n")
+
+
+@pytest.mark.parametrize("lazy", ["===", "--"])
+def test_lazy_setext_like_text_preserves_raw_html_boundary(lazy):
+    assert "after" in extract_anchors(f"- item\n{lazy}\n  <pre>\n# After\n")
+
+
+def test_true_thematic_break_exits_list_before_raw_html():
+    assert "after" not in extract_anchors("- item\n---\n  <pre>\n# After\n")
+
+
+@pytest.mark.parametrize("prefix", ["-", "*", "+", "1.", "9."])
+def test_deep_nested_list_markers_keep_target_heading(prefix):
+    assert "after" in extract_anchors((prefix + " ") * 4096 + "item\n# After\n")
