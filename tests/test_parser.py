@@ -295,6 +295,23 @@ def test_padded_destinations_stay_inside_the_paragraph(boundary: str) -> None:
     assert [link.target for link in extract_links(Path("README.md"), md)] == ["ok.md"]
 
 
+def test_wrapped_destinations_in_blockquotes() -> None:
+    md = (
+        "> [a](\n> https://example.org/old\n> )\n"
+        '> [b](b.md\n> "title") [c](c.md\n> )\n'
+        "> > [nested](\n> > d.md)\n"
+        "> [blank](\n>\n> ignored.md)\n"
+        "> [different quote](\n> > ignored.md)"
+    )
+    links = extract_links(Path("README.md"), md)
+    assert [(link.target, link.line_number, link.target_line) for link in links] == [
+        ("https://example.org/old", 1, 2),
+        ("b.md", 4, None),
+        ("c.md", 5, None),
+        ("d.md", 7, 8),
+    ]
+
+
 def test_footnote_continuation_is_not_a_reference_definition() -> None:
     links = extract_links(Path("README.md"), "[^1]:\n    [a](b.md)")
     assert [(link.line_number, link.target) for link in links] == [(2, "b.md")]

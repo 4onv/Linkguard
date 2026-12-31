@@ -943,7 +943,7 @@ def extract_anchors(markdown_text: str) -> set[str]:
     return anchors
 
 
-def _strip_html_comments(markdown_text: str) -> str:
+def _strip_html_comments(markdown_text: str, *, columns: dict[int, list[int]] | None = None) -> str:
     """Remove HTML comments outside fenced/inline code while preserving line numbers."""
     out_lines: list[str] = []
     fence = _FenceTracker()
@@ -978,6 +978,11 @@ def _strip_html_comments(markdown_text: str) -> str:
 
         # Behind the end of a comment, the line stays as far in its list item as it was.
         result = [" " * min(_indent(line), container)] if in_comment else []
+        # Only lines containing comments need a map back to their source columns.
+        positions = None
+        if columns is not None and (in_comment or "<!--" in line):
+            positions = list(range(len(result[0]))) if result else []
+            columns[len(out_lines) + 1] = positions
         i = 0
         n = len(line)
         while i < n:
@@ -991,6 +996,8 @@ def _strip_html_comments(markdown_text: str) -> str:
                 code = _INLINE_CODE_RE.match(line, i)
                 if code:
                     result.append(code[0])
+                    if positions is not None:
+                        positions.extend(range(i, code.end()))
                     i = code.end()
                     continue
                 if line.startswith("<!--", i):
@@ -998,12 +1005,17 @@ def _strip_html_comments(markdown_text: str) -> str:
                     i += 4
                 else:
                     result.append(line[i])
+                    if positions is not None:
+                        positions.append(i)
                     i += 1
 
         stripped = "".join(result)
         if stripped != line and (opening := _fence_opening(stripped.expandtabs(4)[container:])):
             # A comment stood before these characters, so they open no fence.
             marker = opening["marker"]
+            if positions is not None:
+                at = stripped.index(marker)
+                positions[at:at] = [-1] * len(_EMPTY_COMMENT)
             stripped = stripped.replace(marker, _EMPTY_COMMENT + marker, 1)
         out_lines.append(stripped)
         if line.strip() and not items.lazy:
@@ -1147,7 +1159,9 @@ def _inline_paragraphs(lines: list[tuple[int, str]]) -> Iterator[tuple[int, str]
     in_table = False
 
     def flush() -> tuple[int, str]:
-        text = _without_code_spans("\n".join(paragraph))
+        parts = _split_code_spans("\n".join(paragraph))
+        parts[1::2] = [re.sub(r"[^\n]", " ", code) for code in parts[1::2]]
+        text = "".join(parts)
         paragraph.clear()
         return first, text
 
@@ -1156,7 +1170,7 @@ def _inline_paragraphs(lines: list[tuple[int, str]]) -> Iterator[tuple[int, str]
         new_block = (
             number != above_number + 1  # blank line or skipped code block
             or _LIST_MARKER_RE.match(line)
-            or line.lstrip().startswith(">") != above.lstrip().startswith(">")
+            or _quote_depth(line) != _quote_depth(above)
         )
         heading_or_rule = _HEADING_RE.match(line) or _THEMATIC_BREAK_RE.match(line)
         if new_block or heading_or_rule:
@@ -1165,12 +1179,19 @@ def _inline_paragraphs(lines: list[tuple[int, str]]) -> Iterator[tuple[int, str]
             row = _LIST_MARKER_RE.sub("", line.lstrip(" >"))
             in_table = _starts_table(row, lines[index + 1][1].lstrip(" >"))
         separate = (
-            in_table or heading_or_rule or _SETEXT_RE.match(line) or _REFERENCE_DEF_RE.match(line)
+            in_table
+            or heading_or_rule
+            or _SETEXT_RE.match(line)
+            or _REFERENCE_DEF_RE.match(line)
+            or not line.lstrip(" \t>")
         )
         if paragraph and (new_block or separate):
             yield flush()
         if not paragraph:
             first = number
+        elif line.lstrip().startswith(">"):
+            # Quote markers are outside a wrapped link. Keep its source columns intact.
+            line = line.lstrip(" \t>").rjust(len(line))
         paragraph.append(line)
         if separate:
             yield flush()
@@ -1178,7 +1199,8 @@ def _inline_paragraphs(lines: list[tuple[int, str]]) -> Iterator[tuple[int, str]
         yield flush()
 
 
-_InlineLine = tuple[int, str, list[tuple[int, str, int]]]
+_RawMatch = tuple[int, str, int, bool]  # column, raw target, label line, inline destination
+_InlineLine = tuple[int, str, list[_RawMatch]]
 
 
 def _inline_lines(lines: list[tuple[int, str]]) -> Iterator[_InlineLine]:
@@ -1192,7 +1214,7 @@ def _inline_lines(lines: list[tuple[int, str]]) -> Iterator[_InlineLine]:
 def _inline_links(text: str, first: int) -> Iterator[_InlineLine]:
     """Match links across a paragraph, then return line-local spans for HTML and references."""
     starts = [0, *(m.end() for m in re.finditer("\n", text))]
-    matches: list[list[tuple[int, str, int]]] = [[] for _ in starts]
+    matches: list[list[_RawMatch]] = [[] for _ in starts]
     openings: list[tuple[int, bool]] = []
     remainder = []
     end = 0
@@ -1201,7 +1223,7 @@ def _inline_links(text: str, first: int) -> Iterator[_InlineLine]:
             continue  # inside a destination or title, or escaped punctuation
         line = bisect_right(starts, token.start()) - 1
         if token[1]:
-            matches[line].append((token.start() - starts[line], token[1], first + line))
+            matches[line].append((token.start() - starts[line], token[1], first + line, False))
             openings.clear()
         elif token[0].endswith("["):
             openings.append((first + line, token[0] == "!["))
@@ -1212,7 +1234,8 @@ def _inline_links(text: str, first: int) -> Iterator[_InlineLine]:
                 # A wrapped destination can start after the closing bracket.
                 pos = destination.start(1)
                 line = bisect_right(starts, pos) - 1
-                matches[line].append((pos - starts[line], destination[1].strip("<>"), start_line))
+                column = pos - starts[line] + int(destination[1].startswith("<"))
+                matches[line].append((column, destination[1].strip("<>"), start_line, True))
                 # Don't read HTML or references inside the target or title. Keep the
                 # opening parenthesis so reference matching recognises an inline link.
                 remainder.append(text[end : destination.start() + 1])
@@ -1229,7 +1252,8 @@ def _inline_links(text: str, first: int) -> Iterator[_InlineLine]:
 def extract_links(file_path: Path, markdown_text: str) -> list[LinkRef]:
     """Extract links from Markdown text, skipping code blocks and HTML comments."""
     links: list[LinkRef] = []
-    text = _strip_html_comments(_blank_frontmatter(markdown_text))
+    columns: dict[int, list[int]] = {}
+    text = _strip_html_comments(_blank_frontmatter(markdown_text), columns=columns)
     lines = list(_link_content_lines(text.splitlines()))
     definitions = _reference_definitions(lines)
 
@@ -1237,7 +1261,7 @@ def extract_links(file_path: Path, markdown_text: str) -> list[LinkRef]:
         for pattern in (_HTML_LINK_RE, _HTML_IMAGE_RE):
             for match in pattern.finditer(cleaned):
                 target = match.group(1) if match.group(1) is not None else match.group(2)
-                raw_matches.append((match.start(), target.strip(), line_number))
+                raw_matches.append((match.start(), target.strip(), line_number, False))
 
         for reference in _REFERENCE_USE_RE.finditer(cleaned):
             if _escaped_opening_bracket(cleaned, reference.start()):
@@ -1251,11 +1275,11 @@ def extract_links(file_path: Path, markdown_text: str) -> list[LinkRef]:
             label = _reference_label(label_text)
             target = definitions.get(label)
             if target is not None:
-                raw_matches.append((reference.start(), target, line_number))
+                raw_matches.append((reference.start(), target, line_number, False))
 
         raw_matches.sort(key=lambda item: item[0])
 
-        for _, raw_target, start_line in raw_matches:
+        for column, raw_target, start_line, inline in raw_matches:
             target = html.unescape(re.sub(rf"\\(?={_ESCAPE_CHAR})", "", raw_target))
             is_external = target.lower().startswith(("http://", "https://"))
             if not target or target.startswith("//"):
@@ -1265,11 +1289,14 @@ def extract_links(file_path: Path, markdown_text: str) -> list[LinkRef]:
             # A template expression (Jinja, Liquid, Nunjucks) is a path only after the build.
             if "{{" in target or "{%" in target:
                 continue
+            if inline and line_number in columns:
+                column = columns[line_number][column]
             links.append(
                 LinkRef(
                     source_file=file_path,
                     line_number=start_line,
                     target_line=line_number if start_line != line_number else None,
+                    target_column=column if inline else None,
                     target=target,
                     is_external=is_external,
                     raw_target=raw_target if raw_target != target else None,

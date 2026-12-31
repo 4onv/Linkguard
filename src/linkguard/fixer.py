@@ -1,10 +1,10 @@
 """Rewrite permanently redirected URLs in Markdown files."""
 
-import re
 from collections import defaultdict
 from pathlib import Path
 
-from linkguard.models import CheckResult, LinkStatus
+from linkguard.models import CheckResult, LinkRef, LinkStatus
+from linkguard.parser import extract_links, without_mdx_code
 
 
 def apply_redirect_fixes(results: list[CheckResult]) -> int:
@@ -31,32 +31,43 @@ def apply_redirect_fixes_with_results(results: list[CheckResult]) -> list[CheckR
 
     fixed: list[CheckResult] = []
     for file_path, file_results in by_file.items():
-        raw = file_path.read_text(encoding="utf-8")
-        newline = "\r\n" if "\r\n" in raw else "\n"
-        lines = raw.splitlines()
-        trailing_newline = raw.endswith(("\n", "\r\n"))
+        with file_path.open(encoding="utf-8", newline="") as source:
+            raw = source.read()
+        lines = raw.splitlines(keepends=True)
 
-        file_changed = False
+        # Check the current file again: the source may have changed during the URL checks.
+        page = without_mdx_code(raw) if file_path.suffix.lower() == ".mdx" else raw
+        visible = page.splitlines() if page != raw else None
+        columns: dict[LinkRef, set[int | None]] = defaultdict(set)
+        for link in extract_links(file_path, page):
+            columns[link].add(link.target_column)
+
+        edits: dict[int, dict[int, tuple[int, str]]] = defaultdict(dict)
         for res in file_results:
             idx = (res.link.target_line or res.link.line_number) - 1
-            if not (0 <= idx < len(lines)):
+            if not (0 <= idx < len(lines)) or not res.final_url:
+                continue
+            candidates = columns[res.link]
+            start = res.link.target_column
+            # A caller may supply a LinkRef without a column. Never guess between matches.
+            if start is None and len(candidates) == 1:
+                start = next(iter(candidates))
+            if start is None or start not in candidates:
+                continue
+            # MDX can remove expressions or indentation before a link. Its column is
+            # unsafe if the Markdown that was checked and the source disagree there.
+            if visible is not None and visible[idx][:start] != lines[idx][:start]:
                 continue
             old_target = res.link.raw_target or res.link.target
-            new_target = res.final_url
-            # A wrapped destination starts its own line after the link opener.
-            wrapped = (
-                res.link.target_line and idx > 0 and lines[idx - 1].rstrip(" \t").endswith("](")
-            )
-            prefix = r"^" if wrapped else r"\]\("
-            match = re.search(rf"{prefix}[ \t]*<?({re.escape(old_target)})(?=[\s>)]|$)", lines[idx])
-            if new_target and match:
-                start, end = match.span(1)
-                lines[idx] = lines[idx][:start] + new_target + lines[idx][end:]
+            if start not in edits.get(idx, {}) and lines[idx].startswith(old_target, start):
+                edits[idx][start] = (start + len(old_target), res.final_url)
                 fixed.append(res)
-                file_changed = True
 
-        if file_changed:
-            updated = newline.join(lines) + (newline if trailing_newline else "")
-            file_path.write_text(updated, encoding="utf-8")
+        # Work from the right so a longer replacement never shifts another destination.
+        for idx, replacements in edits.items():
+            for start, (end, url) in sorted(replacements.items(), reverse=True):
+                lines[idx] = lines[idx][:start] + url + lines[idx][end:]
+        if edits:
+            file_path.write_text("".join(lines), encoding="utf-8", newline="")
 
     return fixed
