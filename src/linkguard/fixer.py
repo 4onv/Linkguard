@@ -1,5 +1,6 @@
 """Rewrite permanently redirected URLs in Markdown files."""
 
+import re
 from collections import defaultdict
 from pathlib import Path
 
@@ -42,8 +43,15 @@ def apply_redirect_fixes_with_results(results: list[CheckResult]) -> list[CheckR
                 continue
             old_target = res.link.raw_target or res.link.target
             new_target = res.final_url
-            if new_target and f"({old_target}" in lines[idx]:
-                lines[idx] = lines[idx].replace(f"({old_target}", f"({new_target}", 1)
+            # A wrapped destination starts its own line after the link opener.
+            wrapped = (
+                res.link.target_line and idx > 0 and lines[idx - 1].rstrip(" \t").endswith("](")
+            )
+            prefix = r"^" if wrapped else r"\]\("
+            match = re.search(rf"{prefix}[ \t]*<?({re.escape(old_target)})(?=[\s>)]|$)", lines[idx])
+            if new_target and match:
+                start, end = match.span(1)
+                lines[idx] = lines[idx][:start] + new_target + lines[idx][end:]
                 fixed.append(res)
                 file_changed = True
 

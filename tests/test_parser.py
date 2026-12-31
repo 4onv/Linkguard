@@ -295,6 +295,11 @@ def test_padded_destinations_stay_inside_the_paragraph(boundary: str) -> None:
     assert [link.target for link in extract_links(Path("README.md"), md)] == ["ok.md"]
 
 
+def test_footnote_continuation_is_not_a_reference_definition() -> None:
+    links = extract_links(Path("README.md"), "[^1]:\n    [a](b.md)")
+    assert [(link.line_number, link.target) for link in links] == [(2, "b.md")]
+
+
 def test_inline_links_keep_balanced_labels_and_separate_the_title() -> None:
     md = (
         "[@dependabot[bot]](bot.md) [a [b [c]]](<my file.md> 'Title')\n"
@@ -1354,6 +1359,19 @@ in-long-code.md}}`
     for is_book, expected in ((False, outside), (True, outside | in_book)):
         links = extract_mdbook_includes(Path("doc.md"), markdown, is_book=is_book)
         assert {(link.line_number, link.target) for link in links} == expected
+
+
+def test_mdbook_includes_in_link_titles_outside_a_book() -> None:
+    markdown = (
+        '[a](target.md "{{#include inline.rs}}")\n'
+        '[ref]: target.md "{{#include reference.rs}}"\n'
+        "`{{#include code.rs}}`\n"
+    )
+    links = extract_mdbook_includes(Path("doc.md"), markdown, is_book=False)
+    assert [(link.line_number, link.target) for link in links] == [
+        (1, "inline.rs"),
+        (2, "reference.rs"),
+    ]
 
 
 def test_snippets_are_read_without_their_lines_or_section() -> None:

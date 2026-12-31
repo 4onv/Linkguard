@@ -1137,10 +1137,7 @@ def _starts_table(row: str, below: str) -> bool:
     return _TABLE_DELIMITER_RE.match(below) is not None and columns(row) == columns(below)
 
 
-_InlineLine = tuple[int, str, list[tuple[int, str, int]]]
-
-
-def _inline_lines(lines: list[tuple[int, str]]) -> Iterator[_InlineLine]:
+def _inline_paragraphs(lines: list[tuple[int, str]]) -> Iterator[tuple[int, str]]:
     """Strip code spans within each paragraph, preserving the original line numbers.
 
     A table row is a paragraph of its own, because nothing in it runs on to the next row.
@@ -1149,11 +1146,10 @@ def _inline_lines(lines: list[tuple[int, str]]) -> Iterator[_InlineLine]:
     first = 0
     in_table = False
 
-    def flush() -> Iterator[_InlineLine]:
+    def flush() -> tuple[int, str]:
         text = _without_code_spans("\n".join(paragraph))
-        if not _REFERENCE_DEF_RE.match(text):
-            yield from _inline_links(text, first)
         paragraph.clear()
+        return first, text
 
     for index, (number, line) in enumerate(lines):
         above_number, above = lines[index - 1] if index else (0, "")
@@ -1172,14 +1168,25 @@ def _inline_lines(lines: list[tuple[int, str]]) -> Iterator[_InlineLine]:
             in_table or heading_or_rule or _SETEXT_RE.match(line) or _REFERENCE_DEF_RE.match(line)
         )
         if paragraph and (new_block or separate):
-            yield from flush()
+            yield flush()
         if not paragraph:
             first = number
         paragraph.append(line)
         if separate:
-            yield from flush()
+            yield flush()
     if paragraph:
-        yield from flush()
+        yield flush()
+
+
+_InlineLine = tuple[int, str, list[tuple[int, str, int]]]
+
+
+def _inline_lines(lines: list[tuple[int, str]]) -> Iterator[_InlineLine]:
+    for first, text in _inline_paragraphs(lines):
+        # Definitions have their own line. A footnote with a continuation can span several.
+        if "\n" not in text and _REFERENCE_DEF_RE.match(text):
+            continue
+        yield from _inline_links(text, first)
 
 
 def _inline_links(text: str, first: int) -> Iterator[_InlineLine]:
@@ -1278,8 +1285,11 @@ def _lines_without_code(markdown_text: str) -> list[str]:
     Code, HTML comments and frontmatter are left out, and every line keeps its number.
     """
     lines = _strip_html_comments(_blank_frontmatter(markdown_text)).splitlines()
-    kept = {number: line for number, line, _ in _inline_lines(list(_link_content_lines(lines)))}
-    return [kept.get(number, "") for number in range(1, len(lines) + 1)]
+    kept = [""] * len(lines)
+    for first, text in _inline_paragraphs(list(_link_content_lines(lines))):
+        for index, line in enumerate(text.split("\n"), start=first - 1):
+            kept[index] = line
+    return kept
 
 
 def _without_escaped_include(line: str) -> str:

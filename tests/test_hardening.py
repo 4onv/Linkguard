@@ -120,6 +120,35 @@ def test_multiline_link_redirect_updates_the_destination_line(tmp_path: Path) ->
     assert doc.read_text(encoding="utf-8") == "[a long\nlabel](https://example.org/new 'Guide')\n"
 
 
+@pytest.mark.parametrize(
+    "markdown",
+    [
+        "[a]( https://example.org/old )",
+        "[a](\nhttps://example.org/old\n)",
+        "![a](\t<https://example.org/old>\t'Guide' )",
+        "[long\nlabel]( \n  <https://example.org/old> \n  'Guide'\n)\n",
+    ],
+)
+def test_fix_redirect_preserves_destination_padding(tmp_path: Path, markdown: str) -> None:
+    doc = tmp_path / "readme.md"
+    doc.write_text(markdown, encoding="utf-8")
+    (link,) = extract_links(doc, markdown)
+    result = CheckResult(link, LinkStatus.REDIRECT, final_url="https://example.org/new")
+    assert apply_redirect_fixes([result]) == 1
+    assert doc.read_text(encoding="utf-8") == markdown.replace("/old", "/new")
+
+
+def test_fix_padded_redirect_does_not_replace_a_url_prefix(tmp_path: Path) -> None:
+    doc = tmp_path / "readme.md"
+    prefix = "[keep](https://example.org/older) https://example.org/old "
+    markdown = prefix + "[move]( https://example.org/old )"
+    doc.write_text(markdown, encoding="utf-8")
+    link = extract_links(doc, markdown)[-1]
+    result = CheckResult(link, LinkStatus.REDIRECT, final_url="https://example.org/new")
+    assert apply_redirect_fixes([result]) == 1
+    assert doc.read_text(encoding="utf-8") == prefix + "[move]( https://example.org/new )"
+
+
 def test_fixer_does_not_count_unreplaced_links(tmp_path: Path) -> None:
     readme = tmp_path / "README.md"
     readme.write_text("See <https://github.com/old/repo> for details.\n", encoding="utf-8")
