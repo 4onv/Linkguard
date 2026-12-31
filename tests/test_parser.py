@@ -11,6 +11,7 @@ from linkguard.parser import (
     extract_mdbook_includes,
     extract_snippets,
     slugify_heading,
+    without_mdx_code,
 )
 
 
@@ -1408,3 +1409,234 @@ def test_unfinished_transclusions_take_linear_time() -> None:
         assert extract_mdbook_includes(Path("doc.md"), text, is_book=True) == []
         assert extract_snippets(Path("doc.md"), text, is_site=True) == []
     assert time.perf_counter() - start < 5
+
+
+def test_mdx_is_read_without_its_javascript() -> None:
+    page = """---
+title: {x
+---
+import {
+  a,
+
+  b
+} from "./b"
+
+export const Box = () => (
+  <a href="./export.md">
+
+  don't {x}</a>
+)
+
+# Title {/* #my-id */}
+## Two {#two}
+
+{/* [x](./comment.md)
+
+[x](./comment2.md) */}
+Text {count} [x](./expression.md) `{` [x](./code.md) \\{ [x](./escaped.md) } {"}"} [x](./string.md)
+<Card title="a { b" href={url}>
+    [x](./indented.md)
+
+    ```js
+    [x](./fence.md) {
+    ```
+</Card>
+[x](./after.md) {`}`} [x](./template.md) {
+[x](./unclosed.md)
+"""
+    text = without_mdx_code(page)
+    lines = page.splitlines()
+    links = extract_links(Path("page.mdx"), text)
+    assert [link.target for link in links] == [
+        "./expression.md",
+        "./code.md",
+        "./escaped.md",
+        "./string.md",
+        "./indented.md",
+        "./after.md",
+        "./template.md",
+        "./unclosed.md",
+    ]
+    assert all(link.target in lines[link.line_number - 1] for link in links)
+    assert extract_anchors(text) == {"title", "my-id", "two"}
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "{ /}/.test('[x](./code.md)') }",
+        "{ x.replace(/[}/]\\}/g, '[x](./code.md)') }",
+        "{ x => /}/.test('[x](./code.md)') }",
+        "{  /}/.test('[x](./code.md)') }",
+        "{ f(\n    /}}/, '[x](./code.md)') }",
+        "{ () => { return\t/}}/.test('[x](./code.md)') } }",
+        "{ /* } */ '[x](./code.md)' }",
+        "{ `outer ${`inner }`}` + '[x](./code.md)' }",
+        "{ `${ { a: `}` }.a }\\`}` + '[x](./code.md)' }",
+        "{ `{\n\n[x](./code.md)` }",
+        "{ <p>the ` key, [x](./code.md)</p> }",
+        "{ <a href='https://x.y'>/{a}/ [x](./code.md)</a> }",
+        "{ // don't {\n <A.b c={ `}` } d='\\'>{/* } */}<b title=\"/>\" />` [x](./code.md)</A.b> }",
+        "{ [<>{ `${ <i>}</i> }` } ` [x](./code.md)</>, a < b, /`/] }",
+        "> ~~~js\n> {\n> ~~~\n",
+        "- > ~~~js\n  > {\n  > ~~~\n",
+        "> > ```js\n> > {\n",
+        '> ~~~mdx\n> { "[x](./code.md)" }\n> ~~~\n',
+        '<Card title="[x](./code.md)" />',
+        '<Card title= "[x](./code.md)" />',
+        '<Card title =\n  "a > [x](./code.md)" />',
+        '<Card data-href="[x](./code.md)" />',
+        '<Card href="[x](./code.md)" />',
+        '<a data-href="[x](./code.md)" />',
+        "<Card title='<a href=\"./code.md\">x</a> <https://x.y/code.md>' />",
+        "<Card title='<img src=\"./code.md\">' />",
+        '<a name="[x](./code.md)" />',
+        "<a id='a' title=' href=\"./code.md\"'>a</a>",
+        "<Card\n  title='{ [x](./code.md)\n  [x][ref]'\n/>\n\n[ref]: ./code.md\n",
+    ],
+)
+def test_mdx_code_and_attributes_hide_no_link_and_hold_none(code: str) -> None:
+    page = f"{code}\n\n[x](./after.md) }}\n"
+    links = extract_links(Path("page.mdx"), without_mdx_code(page))
+    assert [(link.target, link.line_number) for link in links] == [
+        ("./after.md", page[: page.index("./after")].count("\n") + 1)
+    ]
+
+
+def test_a_backtick_in_the_text_of_an_mdx_tag_starts_no_template() -> None:
+    page = "{<p>Press the ` key.</p>}\n\n[x](./after.md)\n\n{`value`}\n"
+    links = extract_links(Path("page.mdx"), without_mdx_code(page))
+    assert [link.target for link in links] == ["./after.md"]
+
+
+def test_mdx_links_in_attributes_are_read() -> None:
+    page = (
+        '<b\n/> <a href="[x](./a=1.md)">a</a> <a href="./[slug].md">a</a>'
+        ' <a id="a" href = "./[id].md">a</a>'
+        " <img alt=\"[x](./no.md)\" src='./a.png' />"
+        ' c="[x](./b.md)"\n'
+    )
+    links = extract_links(Path("page.mdx"), without_mdx_code(page))
+    assert [link.target for link in links] == [
+        "[x](./a=1.md)",
+        "./[slug].md",
+        "./[id].md",
+        "./a.png",
+        "./b.md",
+    ]
+
+
+def test_mdx_comment_is_an_id_only_in_a_heading() -> None:
+    page = """{/* #note */}
+Text {/* #text */} {#attribute}
+
+- # In a list {/* #list */}
+
+> ## In a quote {#quote}
+
+Underlined {/* #under */}
+---
+
+- > Underlined in a quote {/* #both */}
+  > ---
+
+Not underlined {/* #rule */}
+> ---
+
+{/* #alone */}
+---
+
+> {#bare}
+> ---
+
+{
+/* #lines */
+}
+
+[x](./after.md)
+"""
+    text = without_mdx_code(page)
+    assert extract_anchors(text) >= {"list", "quote", "under", "both"}
+    assert not extract_anchors(text) & {
+        *("note", "text", "attribute", "lines", "rule", "alone", "bare"),
+    }
+    assert [link.line_number for link in extract_links(Path("page.mdx"), text)] == [27]
+
+
+def test_unfinished_mdx_takes_linear_time() -> None:
+    start = time.perf_counter()
+    for text in (
+        "{" * 50_000,
+        "export (\n\n" * 10_000,
+        "{`" * 20_000,
+        "{'" * 20_000,
+        "{/*" * 20_000,
+        "{x\n" * 20_000,
+        "`a\n\n" * 20_000,
+        '="' * 50_000,
+        "a {b} `c` " * 300_000,
+        "# {#a} " * 20_000,
+        "<a =\"'" * 20_000,
+        "{=/[" * 2_000,
+        "{" + "=/[" * 20_000,
+        "{" + "= \n" * 20_000,
+        "<a " + "href " * 50_000,
+        "<a " + "= " * 50_000,
+        "<a =" + " " * 200_000,
+        "{`" + "\\`" * 50_000,
+        "{'" + "\\'" * 50_000,
+        "{`${" * 20_000,
+        "{<a>" * 20_000,
+        "{(/*;*/" * 10_000,
+    ):
+        without_mdx_code(text)
+    assert time.perf_counter() - start < 10
+
+
+@pytest.mark.parametrize(
+    "fenced",
+    [
+        "- ```js\n  import {\n\n  } from 'x'\n  ```",
+        "- text\n  more text\n  ```js\n  {\n\n  ```",
+        "1. - ```js\n     {\n\n     ```",
+        "-   text\n\n    more text\n    ```js\n    {\n\n    ```",
+        "- text\n\n      ```js\n      {\n\n      ```",
+        "- ```js\n  {",
+        "<Card>\n    text\n    ```js\n    {\n\n    [x](./code.md)\n    ```\n</Card>",
+        "- a\n\n          - b\n          - c\n\n        ```js\n        {\n\n        ```",
+        "<Card>\n        - ```js\n          {\n\n          [x](./code.md)\n          ```\n</Card>",
+    ],
+)
+def test_mdx_after_a_fence_in_a_list_or_a_tag_is_still_read(fenced: str) -> None:
+    page = f"{fenced}\n\n[x](./after.md) {{'[x](./string.md)'}}\n\n## Two {{/* #two */}}\n"
+    text = without_mdx_code(page)
+    links = extract_links(Path("page.mdx"), text)
+    assert [(link.target, link.line_number) for link in links] == [
+        ("./after.md", page[: page.index("./after")].count("\n") + 1)
+    ]
+    assert extract_anchors(text) == {"two"}
+
+
+def test_mdx_headings_and_links_are_read_at_any_depth_of_a_list() -> None:
+    page = """1. one
+   - two
+
+     ## Deep {/* #deep */}
+     [x](./below.md)
+
+     [x](./next.md)
+
+     ```md
+     [x](./fence.md)
+     ```
+
+<Card>
+        ## Tag
+
+        [x](./tag.md)
+</Card>
+"""
+    text = without_mdx_code(page)
+    targets = [link.target for link in extract_links(Path("page.mdx"), text)]
+    assert targets == ["./below.md", "./next.md", "./tag.md"]
+    assert extract_anchors(text) == {"deep", "tag"}
