@@ -182,14 +182,25 @@ def test_fix_redirect_skips_a_destination_that_is_now_code(tmp_path: Path) -> No
     assert doc.read_text(encoding="utf-8") == markdown
 
 
-def test_fix_redirect_skips_shifted_columns_inside_mdx_expressions(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "Hi {name}, ",
+        "{/* note */} ",
+        "<B c={1}>",
+        "<Card>\n    ",
+        '{"[a](https://example.org/old)"}  ',
+        "Hi {name}, {more\n  + text} ",
+    ],
+)
+def test_fix_redirect_maps_mdx_columns_after_expressions(tmp_path: Path, prefix: str) -> None:
     doc = tmp_path / "readme.mdx"
-    mdx = '{"[a](https://example.org/old)"}  [a](https://example.org/old)'
+    mdx = prefix + "[a](https://example.org/old)"
     doc.write_text(mdx, encoding="utf-8")
     (link,) = extract_links(doc, without_mdx_code(mdx))
     result = CheckResult(link, LinkStatus.REDIRECT, final_url="https://example.org/new")
-    assert apply_redirect_fixes([result]) == 0
-    assert doc.read_text(encoding="utf-8") == mdx
+    assert apply_redirect_fixes([result]) == 1
+    assert doc.read_text(encoding="utf-8") == prefix + "[a](https://example.org/new)"
 
 
 def test_fix_padded_redirect_does_not_replace_a_url_prefix(tmp_path: Path) -> None:

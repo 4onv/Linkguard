@@ -36,8 +36,12 @@ def apply_redirect_fixes_with_results(results: list[CheckResult]) -> list[CheckR
         lines = raw.splitlines(keepends=True)
 
         # Check the current file again: the source may have changed during the URL checks.
-        page = without_mdx_code(raw) if file_path.suffix.lower() == ".mdx" else raw
-        visible = page.splitlines() if page != raw else None
+        mdx_columns: dict[int, list[tuple[int, int]]] = {}
+        page = (
+            without_mdx_code(raw, columns=mdx_columns)
+            if file_path.suffix.lower() == ".mdx"
+            else raw
+        )
         columns: dict[LinkRef, set[int | None]] = defaultdict(set)
         for link in extract_links(file_path, page):
             columns[link].add(link.target_column)
@@ -54,10 +58,11 @@ def apply_redirect_fixes_with_results(results: list[CheckResult]) -> list[CheckR
                 start = next(iter(candidates))
             if start is None or start not in candidates:
                 continue
-            # MDX can remove expressions or indentation before a link. Its column is
-            # unsafe if the Markdown that was checked and the source disagree there.
-            if visible is not None and visible[idx][:start] != lines[idx][:start]:
-                continue
+            # The last MDX edit before the URL determines its offset in the source.
+            for visible, original in reversed(mdx_columns.get(idx, ())):
+                if visible <= start:
+                    start += original - visible
+                    break
             old_target = res.link.raw_target or res.link.target
             if start not in edits.get(idx, {}) and lines[idx].startswith(old_target, start):
                 edits[idx][start] = (start + len(old_target), res.final_url)

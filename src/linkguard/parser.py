@@ -461,7 +461,9 @@ def _quote_depth(line: str) -> int:
     return line[: len(line) - len(line.lstrip("> \t"))].count(">")
 
 
-def without_mdx_code(markdown_text: str) -> str:
+def without_mdx_code(
+    markdown_text: str, *, columns: dict[int, list[tuple[int, int]]] | None = None
+) -> str:
     """Return an MDX page as Markdown, without what it runs as JavaScript.
 
     That is an import, an export and an expression in braces, comments included. The explicit id
@@ -473,6 +475,20 @@ def without_mdx_code(markdown_text: str) -> str:
     quote = _QuoteInItem()
     result: list[str] = []
     position = line_end = paragraph_end = unclosed = extra = margin = 0
+    starts = [0, *(m.end() for m in re.finditer("\n", text))] if columns is not None else []
+    column = 0
+
+    def emit(part: str, end: int) -> None:
+        """Record a Markdown/source column pair after each width-changing edit."""
+        nonlocal position, column
+        result.append(part)
+        if columns is not None:
+            column = len(part.rpartition("\n")[2]) if "\n" in part else column + len(part)
+            if len(part) != end - position:
+                row = bisect_right(starts, end) - 1
+                columns.setdefault(row, []).append((column, end - starts[row]))
+        position = end
+
     after_blank = True
     in_heading = in_tag = False
     while position < len(text):
@@ -489,8 +505,7 @@ def without_mdx_code(markdown_text: str) -> str:
                     unclosed += 1
                     blank = _BLANK_LINE_RE.search(text, position)
                     end = blank.start() if blank else len(text)
-                result.append("\n" * text.count("\n", position, end))
-                position = end
+                emit("\n" * text.count("\n", position, end), end)
                 continue
             container = items.content
             content = line
@@ -522,16 +537,14 @@ def without_mdx_code(markdown_text: str) -> str:
                     content = _blank_before(expanded, container)
             if not items.lazy and fence.covers(content, container):
                 items.read("")
-                result.append(line)
-                position = line_end
+                emit(line, line_end)
                 continue
             if content.strip() and not items.lazy:
                 items.read(content[container:])
             unquoted = quote.text(content[container:])
             if content.strip() and not unquoted.strip():
                 # Code in a fence of the quote, which extract_links would read, or an empty line.
-                result.append("\n" * line.count("\n"))
-                position = line_end
+                emit("\n" * line.count("\n"), line_end)
                 continue
             next_line = text[line_end : text.find("\n", line_end) + 1 or len(text)]
             in_heading = bool(
@@ -544,16 +557,14 @@ def without_mdx_code(markdown_text: str) -> str:
                 )
             )
             start = len(line) - len(line.lstrip(" \t"))
-            result.append(line[:start])
-            position = line_end - len(line) + start
+            emit(line[:start], line_end - len(line) + start)
         if position >= paragraph_end:
             blank = _BLANK_LINE_RE.search(text, position)
             paragraph_end = blank.start() if blank else len(text)
             in_tag = False
         token = _MDX_TOKEN_RE.search(text, position, line_end)
         start = token.start() if token else line_end
-        result.append(text[position:start])
-        position = start
+        emit(text[position:start], start)
         if not token:
             continue
         end = token.end()
@@ -580,8 +591,7 @@ def without_mdx_code(markdown_text: str) -> str:
             else:
                 end = close
                 kept = "\n" * text.count("\n", start, end)
-        result.append(kept)
-        position = end
+        emit(kept, end)
     return "".join(result)
 
 
@@ -1149,49 +1159,57 @@ def _starts_table(row: str, below: str) -> bool:
     return _TABLE_DELIMITER_RE.match(below) is not None and columns(row) == columns(below)
 
 
-def _inline_paragraphs(lines: list[tuple[int, str]]) -> Iterator[tuple[int, str]]:
+def _inline_paragraphs(
+    lines: list[tuple[int, str]], *, code_fill: str = " "
+) -> Iterator[tuple[int, str]]:
     """Strip code spans within each paragraph, preserving the original line numbers.
 
     A table row is a paragraph of its own, because nothing in it runs on to the next row.
     """
     paragraph: list[str] = []
-    first = 0
+    first = quote_depth = 0
     in_table = False
 
     def flush() -> tuple[int, str]:
         parts = _split_code_spans("\n".join(paragraph))
-        parts[1::2] = [re.sub(r"[^\n]", " ", code) for code in parts[1::2]]
+        parts[1::2] = [re.sub(r"[^\n]", code_fill, code) for code in parts[1::2]]
         text = "".join(parts)
         paragraph.clear()
         return first, text
 
     for index, (number, line) in enumerate(lines):
-        above_number, above = lines[index - 1] if index else (0, "")
+        above_number = lines[index - 1][0] if index else 0
+        depth = _quote_depth(line)
+        content = line.lstrip(" \t>") if depth else line
+        item = _LIST_MARKER_RE.match(content)
+        if item:
+            content = content[item.end() :]
+            depth += _quote_depth(content)
+            content = content.lstrip(" \t>")
         new_block = (
             number != above_number + 1  # blank line or skipped code block
-            or _LIST_MARKER_RE.match(line)
-            or _quote_depth(line) != _quote_depth(above)
+            or item
+            or depth > quote_depth  # fewer markers can be a lazy continuation
         )
-        heading_or_rule = _HEADING_RE.match(line) or _THEMATIC_BREAK_RE.match(line)
-        if new_block or heading_or_rule:
+        heading_or_rule = _HEADING_RE.match(content) or _THEMATIC_BREAK_RE.match(content)
+        if new_block or heading_or_rule or depth != quote_depth:
             in_table = False
         if not in_table and index + 1 < len(lines) and lines[index + 1][0] == number + 1:
-            row = _LIST_MARKER_RE.sub("", line.lstrip(" >"))
-            in_table = _starts_table(row, lines[index + 1][1].lstrip(" >"))
+            in_table = _starts_table(content, lines[index + 1][1].lstrip(" >"))
         separate = (
             in_table
             or heading_or_rule
-            or _SETEXT_RE.match(line)
-            or _REFERENCE_DEF_RE.match(line)
-            or not line.lstrip(" \t>")
+            or _SETEXT_RE.match(content)
+            or _REFERENCE_DEF_RE.match(content)
+            or not content.strip()
         )
         if paragraph and (new_block or separate):
             yield flush()
         if not paragraph:
-            first = number
-        elif line.lstrip().startswith(">"):
+            first, quote_depth = number, depth
+        elif depth:
             # Quote markers are outside a wrapped link. Keep its source columns intact.
-            line = line.lstrip(" \t>").rjust(len(line))
+            line = content.rjust(len(line))
         paragraph.append(line)
         if separate:
             yield flush()
@@ -1204,7 +1222,8 @@ _InlineLine = tuple[int, str, list[_RawMatch]]
 
 
 def _inline_lines(lines: list[tuple[int, str]]) -> Iterator[_InlineLine]:
-    for first, text in _inline_paragraphs(lines):
+    # A code span keeps its width, but must not stand in for destination padding.
+    for first, text in _inline_paragraphs(lines, code_fill="\0"):
         # Definitions have their own line. A footnote with a continuation can span several.
         if "\n" not in text and _REFERENCE_DEF_RE.match(text):
             continue
@@ -1280,6 +1299,8 @@ def extract_links(file_path: Path, markdown_text: str) -> list[LinkRef]:
         raw_matches.sort(key=lambda item: item[0])
 
         for column, raw_target, start_line, inline in raw_matches:
+            if "\0" in raw_target:
+                continue
             target = html.unescape(re.sub(rf"\\(?={_ESCAPE_CHAR})", "", raw_target))
             is_external = target.lower().startswith(("http://", "https://"))
             if not target or target.startswith("//"):

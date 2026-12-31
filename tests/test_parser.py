@@ -312,6 +312,23 @@ def test_wrapped_destinations_in_blockquotes() -> None:
     ]
 
 
+def test_code_spans_are_not_destination_padding() -> None:
+    md = '[bad](missing.md `sample`) [bad](`example` hidden.md)\n[good]( visible.md "see `code`" )'
+    assert [link.target for link in extract_links(Path("README.md"), md)] == ["visible.md"]
+
+
+@pytest.mark.parametrize("markdown", ["- > [a](\n  > missing.md)", "> [a](\nmissing.md)"])
+def test_wrapped_destinations_in_list_and_lazy_quotes(markdown: str) -> None:
+    (link,) = extract_links(Path("README.md"), markdown)
+    assert (link.target, link.line_number, link.target_line) == ("missing.md", 1, 2)
+
+
+@pytest.mark.parametrize("boundary", ["---", "===", "# Heading", "- item"])
+def test_quoted_blocks_interrupt_wrapped_links(boundary: str) -> None:
+    md = f"> [a](\n> {boundary}\n> )\n> [begin\n> {boundary}\n> end](no.md) [ok](good.md)"
+    assert [link.target for link in extract_links(Path("README.md"), md)] == ["good.md"]
+
+
 def test_footnote_continuation_is_not_a_reference_definition() -> None:
     links = extract_links(Path("README.md"), "[^1]:\n    [a](b.md)")
     assert [(link.line_number, link.target) for link in links] == [(2, "b.md")]
