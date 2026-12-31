@@ -268,6 +268,33 @@ def test_extract_links_handles_titles_line_edges_and_crlf() -> None:
     ]
 
 
+def test_padded_inline_links_report_label_and_destination_lines() -> None:
+    md = (
+        "[tab](\tmissing-tab.md)\r\n"
+        "[next](\r\nmissing-nl.md) [end](other.md)\r\n"
+        "[before close](missing-nl2.md\r\n)\r\n"
+        "[spaces](  missing-sp.md  ) ![img]( asset(2).png \t)\r\n"
+        '[angle]( \n <https://example.org/a> "read [ref]"  \n)\n\n'
+        "[ref]: ignored.md"
+    )
+    links = extract_links(Path("README.md"), md)
+    assert [(link.target, link.line_number, link.target_line) for link in links] == [
+        ("missing-tab.md", 1, None),
+        ("missing-nl.md", 2, 3),
+        ("other.md", 3, None),
+        ("missing-nl2.md", 4, None),
+        ("missing-sp.md", 6, None),
+        ("asset(2).png", 6, None),
+        ("https://example.org/a", 7, 8),
+    ]
+
+
+@pytest.mark.parametrize("boundary", ["", "## Heading", "- next item", "~~~\ncode\n~~~"])
+def test_padded_destinations_stay_inside_the_paragraph(boundary: str) -> None:
+    md = f"[bad](\n{boundary}\nmissing.md) [space]( a b.md ) [yes](ok.md)"
+    assert [link.target for link in extract_links(Path("README.md"), md)] == ["ok.md"]
+
+
 def test_inline_links_keep_balanced_labels_and_separate_the_title() -> None:
     md = (
         "[@dependabot[bot]](bot.md) [a [b [c]]](<my file.md> 'Title')\n"

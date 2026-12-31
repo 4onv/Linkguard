@@ -3,6 +3,7 @@
 import html
 import re
 import unicodedata
+from bisect import bisect_right
 from collections.abc import Iterable, Iterator
 from html.parser import HTMLParser
 from pathlib import Path
@@ -16,8 +17,9 @@ _TITLE = r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\))"""
 # For bare destinations, prefer one level of balanced parentheses and retain
 # the original first-')' fallback when the closing delimiter is missing.
 _DESTINATION = (
-    rf"\((<[^<>\r\n]*>|(?!<)(?:(?:\\{_ESCAPE_CHAR}|[^()\s]|\((?:\\{_ESCAPE_CHAR}|[^()\s])*\))+"
-    rf"|(?:\\{_ESCAPE_CHAR}|[^)\s])+))(?:\s+{_TITLE})?\)"
+    r"\([ \t\n]*"
+    rf"(<[^<>\r\n]*>|(?!<)(?:(?:\\{_ESCAPE_CHAR}|[^()\s]|\((?:\\{_ESCAPE_CHAR}|[^()\s])*\))+"
+    rf"|(?:\\{_ESCAPE_CHAR}|[^)\s])+))(?:\s+{_TITLE})?[ \t\n]*\)"
 )
 _LINK_LABEL = r"(?:\\.|[^\\\]])*"
 _DESTINATION_RE = re.compile(_DESTINATION)
@@ -1135,7 +1137,10 @@ def _starts_table(row: str, below: str) -> bool:
     return _TABLE_DELIMITER_RE.match(below) is not None and columns(row) == columns(below)
 
 
-def _inline_lines(lines: list[tuple[int, str]]) -> Iterator[tuple[int, str, bool]]:
+_InlineLine = tuple[int, str, list[tuple[int, str, int]]]
+
+
+def _inline_lines(lines: list[tuple[int, str]]) -> Iterator[_InlineLine]:
     """Strip code spans within each paragraph, preserving the original line numbers.
 
     A table row is a paragraph of its own, because nothing in it runs on to the next row.
@@ -1144,10 +1149,10 @@ def _inline_lines(lines: list[tuple[int, str]]) -> Iterator[tuple[int, str, bool
     first = 0
     in_table = False
 
-    def flush() -> Iterator[tuple[int, str, bool]]:
+    def flush() -> Iterator[_InlineLine]:
         text = _without_code_spans("\n".join(paragraph))
-        for offset, cleaned in enumerate(text.split("\n")):
-            yield first + offset, cleaned, offset == 0
+        if not _REFERENCE_DEF_RE.match(text):
+            yield from _inline_links(text, first)
         paragraph.clear()
 
     for index, (number, line) in enumerate(lines):
@@ -1177,36 +1182,41 @@ def _inline_lines(lines: list[tuple[int, str]]) -> Iterator[tuple[int, str, bool
         yield from flush()
 
 
-def _inline_links(
-    text: str, number: int, openings: list[tuple[int, bool]]
-) -> tuple[list[tuple[int, str, int]], str]:
-    """Match balanced labels, keeping their start line across paragraph continuations."""
-    matches = []
+def _inline_links(text: str, first: int) -> Iterator[_InlineLine]:
+    """Match links across a paragraph, then return line-local spans for HTML and references."""
+    starts = [0, *(m.end() for m in re.finditer("\n", text))]
+    matches: list[list[tuple[int, str, int]]] = [[] for _ in starts]
+    openings: list[tuple[int, bool]] = []
     remainder = []
     end = 0
     for token in _INLINE_TOKEN_RE.finditer(text):
         if token.start() < end or token[0].startswith("\\"):
             continue  # inside a destination or title, or escaped punctuation
+        line = bisect_right(starts, token.start()) - 1
         if token[1]:
-            matches.append((token.start(), token[1], number))
+            matches[line].append((token.start() - starts[line], token[1], first + line))
             openings.clear()
         elif token[0].endswith("["):
-            openings.append((number, token[0] == "!["))
+            openings.append((first + line, token[0] == "!["))
         elif openings:
             start_line, image = openings.pop()
             destination = _DESTINATION_RE.match(text, token.end())
             if destination:
-                matches.append((token.start(), destination[1].strip("<>"), start_line))
+                # A wrapped destination can start after the closing bracket.
+                pos = destination.start(1)
+                line = bisect_right(starts, pos) - 1
+                matches[line].append((pos - starts[line], destination[1].strip("<>"), start_line))
                 # Don't read HTML or references inside the target or title. Keep the
                 # opening parenthesis so reference matching recognises an inline link.
                 remainder.append(text[end : destination.start() + 1])
-                remainder.append(" " * (len(destination[0]) - 1))
+                remainder.append(re.sub(r"[^\n]", " ", destination[0][1:]))
                 end = destination.end()
                 # A link can wrap an image (a badge), but not another link.
                 if not image:
                     openings.clear()
     remainder.append(text[end:])
-    return matches, "".join(remainder)
+    for offset, cleaned in enumerate("".join(remainder).split("\n")):
+        yield first + offset, cleaned, matches[offset]
 
 
 def extract_links(file_path: Path, markdown_text: str) -> list[LinkRef]:
@@ -1216,13 +1226,7 @@ def extract_links(file_path: Path, markdown_text: str) -> list[LinkRef]:
     lines = list(_link_content_lines(text.splitlines()))
     definitions = _reference_definitions(lines)
 
-    openings: list[tuple[int, bool]] = []
-    for line_number, cleaned, new_paragraph in _inline_lines(lines):
-        if new_paragraph:
-            openings.clear()
-        if _REFERENCE_DEF_RE.match(cleaned):
-            continue  # definitions are metadata, not usages
-        raw_matches, cleaned = _inline_links(cleaned, line_number, openings)
+    for line_number, cleaned, raw_matches in _inline_lines(lines):
         for pattern in (_HTML_LINK_RE, _HTML_IMAGE_RE):
             for match in pattern.finditer(cleaned):
                 target = match.group(1) if match.group(1) is not None else match.group(2)
