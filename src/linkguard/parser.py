@@ -15,11 +15,12 @@ _ESCAPE_CHAR = r"[!-/:-@\[-`{-~ ]"
 _TITLE = r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^()\\])*\))"""
 # An angle-bracket destination ends at ">", even if it contains parentheses.
 # For bare destinations, prefer one level of balanced parentheses and retain
-# the original first-')' fallback when the closing delimiter is missing.
+# the original first-')' fallback only without leading padding, so an
+# unfinished destination cannot consume a following link after a space or wrap.
 _DESTINATION = (
     r"\([ \t\n]*"
     rf"(<[^<>\r\n]*>|(?!<)(?:(?:\\{_ESCAPE_CHAR}|[^()\s]|\((?:\\{_ESCAPE_CHAR}|[^()\s])*\))+"
-    rf"|(?:\\{_ESCAPE_CHAR}|[^)\s])+))(?:\s+{_TITLE})?[ \t\n]*\)"
+    rf"|(?<=\()(?:\\{_ESCAPE_CHAR}|[^)\s])+))(?:\s+{_TITLE})?[ \t\n]*\)"
 )
 _LINK_LABEL = r"(?:\\.|[^\\\]])*"
 _DESTINATION_RE = re.compile(_DESTINATION)
@@ -1159,6 +1160,16 @@ def _starts_table(row: str, below: str) -> bool:
     return _TABLE_DELIMITER_RE.match(below) is not None and columns(row) == columns(below)
 
 
+def _quote_content(line: str) -> tuple[int, str]:
+    """Remove quote markers, preserving indentation inside the quote."""
+    quoted = line.lstrip(" \t")
+    depth = end = 0
+    while marker := _QUOTE_MARKER_RE.match(quoted, end):
+        end = marker.end()
+        depth += 1
+    return depth, quoted[end:] if depth else line
+
+
 def _inline_paragraphs(
     lines: list[tuple[int, str]], *, code_fill: str = " "
 ) -> Iterator[tuple[int, str]]:
@@ -1168,6 +1179,7 @@ def _inline_paragraphs(
     """
     paragraph: list[str] = []
     first = quote_depth = 0
+    in_item = False
     in_table = False
 
     def flush() -> tuple[int, str]:
@@ -1179,18 +1191,19 @@ def _inline_paragraphs(
 
     for index, (number, line) in enumerate(lines):
         above_number = lines[index - 1][0] if index else 0
-        depth = _quote_depth(line)
-        content = line.lstrip(" \t>") if depth else line
-        item = _LIST_MARKER_RE.match(content)
-        if item:
-            content = content[item.end() :]
-            depth += _quote_depth(content)
-            content = content.lstrip(" \t>")
+        depth, content = _quote_content(line)
         new_block = (
             number != above_number + 1  # blank line or skipped code block
-            or item
             or depth > quote_depth  # fewer markers can be a lazy continuation
         )
+        item = _LIST_MARKER_RE.match(content)
+        if item and paragraph and not new_block and not in_item:
+            if len(item[1]) >= 4 or not _interrupts_paragraph(content, item):
+                item = None
+        if item:
+            nested, content = _quote_content(content[item.end() :])
+            depth += nested
+            new_block = True
         heading_or_rule = _HEADING_RE.match(content) or _THEMATIC_BREAK_RE.match(content)
         if new_block or heading_or_rule or depth != quote_depth:
             in_table = False
@@ -1207,6 +1220,7 @@ def _inline_paragraphs(
             yield flush()
         if not paragraph:
             first, quote_depth = number, depth
+            in_item = item is not None
         elif depth:
             # Quote markers are outside a wrapped link. Keep its source columns intact.
             line = content.rjust(len(line))
@@ -1291,7 +1305,8 @@ def extract_links(file_path: Path, markdown_text: str) -> list[LinkRef]:
             label_text = reference.group(4)
             if not label_text:
                 label_text = reference.group(2)
-            label = _reference_label(label_text)
+            # Definitions remove code spans entirely, including between adjacent words.
+            label = _reference_label(label_text.replace("\0", ""))
             target = definitions.get(label)
             if target is not None:
                 raw_matches.append((reference.start(), target, line_number, False))

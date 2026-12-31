@@ -295,6 +295,27 @@ def test_padded_destinations_stay_inside_the_paragraph(boundary: str) -> None:
     assert [link.target for link in extract_links(Path("README.md"), md)] == ["ok.md"]
 
 
+@pytest.mark.parametrize("padding", [" ", "\t", "\n"])
+def test_unfinished_padded_destination_leaves_the_next_link(padding: str) -> None:
+    md = f"[draft]({padding}[guide](guide.md) [ok]( file(1).md )"
+    assert [link.target for link in extract_links(Path("README.md"), md)] == [
+        "guide.md",
+        "file(1).md",
+    ]
+
+
+def test_reference_labels_with_code_spans_match_their_definitions() -> None:
+    md = (
+        "[foo `code`]: first.md\n[foo`x`bar]: second.md\n[foo bar]: other.md\n\n"
+        "[foo `code`] [see][foo `code`] [foo`x`bar][]"
+    )
+    assert [link.target for link in extract_links(Path("README.md"), md)] == [
+        "first.md",
+        "first.md",
+        "second.md",
+    ]
+
+
 def test_wrapped_destinations_in_blockquotes() -> None:
     md = (
         "> [a](\n> https://example.org/old\n> )\n"
@@ -323,7 +344,18 @@ def test_wrapped_destinations_in_list_and_lazy_quotes(markdown: str) -> None:
     assert (link.target, link.line_number, link.target_line) == ("missing.md", 1, 2)
 
 
-@pytest.mark.parametrize("boundary", ["---", "===", "# Heading", "- item"])
+@pytest.mark.parametrize("continuation", ["    # indented", "    - indented", "2. item", "3) item"])
+def test_quoted_label_continuations(continuation: str) -> None:
+    md = f"> [a\n> {continuation}\n> b](missing.md)"
+    assert [link.target for link in extract_links(Path("README.md"), md)] == ["missing.md"]
+
+
+def test_quoted_label_cannot_span_ordered_list_items() -> None:
+    md = "> 1. [a\n> 2. b](missing.md) [ok](good.md)"
+    assert [link.target for link in extract_links(Path("README.md"), md)] == ["good.md"]
+
+
+@pytest.mark.parametrize("boundary", ["---", "===", "# Heading", "- item", "1. item"])
 def test_quoted_blocks_interrupt_wrapped_links(boundary: str) -> None:
     md = f"> [a](\n> {boundary}\n> )\n> [begin\n> {boundary}\n> end](no.md) [ok](good.md)"
     assert [link.target for link in extract_links(Path("README.md"), md)] == ["good.md"]
