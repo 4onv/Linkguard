@@ -1179,7 +1179,7 @@ def _inline_paragraphs(
     """
     paragraph: list[str] = []
     first = quote_depth = 0
-    in_item = False
+    item_indent = 0
     in_table = False
 
     def flush() -> tuple[int, str]:
@@ -1197,21 +1197,28 @@ def _inline_paragraphs(
             or depth > quote_depth  # fewer markers can be a lazy continuation
         )
         item = _LIST_MARKER_RE.match(content)
-        if item and paragraph and not new_block and not in_item:
-            if len(item[1]) >= 4 or not _interrupts_paragraph(content, item):
+        if item and paragraph and not new_block:
+            # Markers left of the active item's content start a sibling item.
+            indent = len(item[1]) - item_indent
+            if indent >= 4 or (indent >= 0 and not _interrupts_paragraph(content, item)):
                 item = None
         if item:
             nested, content = _quote_content(content[item.end() :])
             depth += nested
             new_block = True
-        heading_or_rule = _HEADING_RE.match(content) or _THEMATIC_BREAK_RE.match(content)
-        if new_block or heading_or_rule or depth != quote_depth:
+        block_start = (
+            _HEADING_RE.match(content)
+            or _THEMATIC_BREAK_RE.match(content)
+            or _HTML_TAG_START_RE.match(content)
+            or _RAW_TEXT_OPEN_RE.match(content)
+        )
+        if new_block or block_start or depth != quote_depth:
             in_table = False
         if not in_table and index + 1 < len(lines) and lines[index + 1][0] == number + 1:
             in_table = _starts_table(content, lines[index + 1][1].lstrip(" >"))
         separate = (
             in_table
-            or heading_or_rule
+            or block_start
             or _SETEXT_RE.match(content)
             or _REFERENCE_DEF_RE.match(content)
             or not content.strip()
@@ -1220,7 +1227,7 @@ def _inline_paragraphs(
             yield flush()
         if not paragraph:
             first, quote_depth = number, depth
-            in_item = item is not None
+            item_indent = _item_content(item.string, item) if item else 0
         elif depth:
             # Quote markers are outside a wrapped link. Keep its source columns intact.
             line = content.rjust(len(line))

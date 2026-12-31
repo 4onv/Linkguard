@@ -355,6 +355,19 @@ def test_quoted_label_cannot_span_ordered_list_items() -> None:
     assert [link.target for link in extract_links(Path("README.md"), md)] == ["good.md"]
 
 
+@pytest.mark.parametrize("marker", ["- ", "10. ", "  - "])
+def test_list_continuation_indent_is_relative_to_the_item(marker: str) -> None:
+    indent = " " * len(marker)
+    md = f"> {marker}[a\n> {indent}    - indented\n> {indent}b](missing.md)"
+    assert [link.target for link in extract_links(Path("README.md"), md)] == ["missing.md"]
+
+
+@pytest.mark.parametrize("tag", ["div", "script"])
+def test_html_blocks_interrupt_padded_destinations(tag: str) -> None:
+    md = f"[a](\n<{tag}>\n)\n</{tag}>\n\n[b](\n<span>\n)"
+    assert [link.target for link in extract_links(Path("README.md"), md)] == ["span"]
+
+
 @pytest.mark.parametrize("boundary", ["---", "===", "# Heading", "- item", "1. item"])
 def test_quoted_blocks_interrupt_wrapped_links(boundary: str) -> None:
     md = f"> [a](\n> {boundary}\n> )\n> [begin\n> {boundary}\n> end](no.md) [ok](good.md)"
