@@ -4,6 +4,7 @@ import http.client
 import mimetypes
 import os.path
 import re
+import tomllib
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -14,7 +15,12 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 from linkguard import __version__
 from linkguard.models import CheckResult, LinkRef, LinkStatus
-from linkguard.parser import extract_anchors, extract_links
+from linkguard.parser import (
+    extract_anchors,
+    extract_links,
+    extract_mdbook_includes,
+    extract_snippets,
+)
 
 _SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", "dist", "build"}
 _USER_AGENT = f"linkguard-cli/{__version__} (+https://github.com/Aws-Abdulsattar/Linkguard)"
@@ -145,7 +151,17 @@ def _repository_root(folder: Path) -> Path | None:
     return next((p for p in (folder, *folder.parents) if (p / ".git").exists()), None)
 
 
-def _check_outside_repository(link: LinkRef, raw_path: str, root: Path) -> CheckResult | None:
+def _outside_repository(link: LinkRef, raw_path: str) -> CheckResult:
+    return CheckResult(
+        link=link,
+        status=LinkStatus.REVIEW,
+        message=f"Target is outside the repository and was not checked: {raw_path}",
+    )
+
+
+def _check_outside_repository(
+    link: LinkRef, raw_path: str, root: Path, *, on_github: bool = True
+) -> CheckResult | None:
     """Judge a relative path that leaves the repository, or return None if it stays inside."""
     source_dir = Path(os.path.abspath(link.source_file.parent))
     repository = _repository_root(source_dir)
@@ -162,17 +178,13 @@ def _check_outside_repository(link: LinkRef, raw_path: str, root: Path) -> Check
             parts.append(part)
 
     # GitHub shows a file under /owner/repo/blob/<branch>/, so two levels up is /owner/repo/.
-    if levels_above == 2 and (not parts or parts[0] in _GITHUB_PAGES):
+    if on_github and levels_above == 2 and (not parts or parts[0] in _GITHUB_PAGES):
         return CheckResult(
             link=link, status=LinkStatus.SKIPPED, message="Links to a GitHub page of the repository"
         )
     # Without a .git, the scanned folder may be a part of the repository.
     if levels_above and repository:
-        return CheckResult(
-            link=link,
-            status=LinkStatus.REVIEW,
-            message=f"Target is outside the repository and was not checked: {raw_path}",
-        )
+        return _outside_repository(link, raw_path)
     return None
 
 
@@ -236,6 +248,124 @@ def check_internal_link(
             )
 
     return CheckResult(link=link, status=LinkStatus.OK)
+
+
+def _folders_above(source: Path, root: Path) -> list[Path]:
+    """List the folder of a page and those above it, up to the repository or the scanned folder."""
+    folder = Path(os.path.abspath(source.parent))
+    top = _repository_root(folder) or Path(os.path.abspath(root.parent if root.is_file() else root))
+    return [path for path in (folder, *folder.parents) if path.is_relative_to(top)]
+
+
+def _find_config(folders: list[Path], *names: str) -> Path | None:
+    """Return the nearest configuration file of a site generator."""
+    return next((f / name for f in folders for name in names if os.path.isfile(f / name)), None)
+
+
+def _yaml_value(key: str, text: str) -> str | None:
+    """Return the first value of a top-level key, if it is a string on the same line."""
+    match = re.search(
+        rf"""^{key}:[ \t]+(?:"([^"\n]+)"|'([^'\n]+)'|([^\s"'#].*?))[ \t]*(?:[ \t]\#.*)?$""",
+        text,
+        re.MULTILINE,
+    )
+    return next(filter(None, match.groups())) if match else None
+
+
+def _read_config(config: Path) -> str:
+    """Return the text of a configuration file, followed by those that a mkdocs.yml inherits."""
+    texts: dict[Path, str] = {}
+    while config not in texts and os.path.isfile(config):
+        texts[config] = config.read_text(encoding="utf-8", errors="replace")
+        parent = _yaml_value("INHERIT", texts[config])
+        config = Path(os.path.abspath(config.parent / parent)) if parent else config
+    return "\n".join(texts.values())
+
+
+def _is_page_of(config: Path | None, page_folder: Path) -> bool:
+    """Return whether a site generator renders the pages in this folder.
+
+    Other files, such as a CONTRIBUTING.md beside book.toml, show its syntax as an example.
+    """
+    if config is None:
+        return False
+    text = _read_config(config)
+    if config.suffix == ".toml":
+        try:
+            pages = str(tomllib.loads(text).get("book", {}).get("src", "src"))
+        except (tomllib.TOMLDecodeError, AttributeError):
+            pages = "src"
+    else:
+        pages = _yaml_value("docs_dir", text) or "docs"
+    return page_folder.is_relative_to(os.path.abspath(config.parent / pages))
+
+
+def _check_mdbook_include(link: LinkRef, root: Path) -> CheckResult:
+    """Verify a file that mdBook includes, whose path is relative to the page."""
+    if os.path.isabs(link.target):
+        repository = _repository_root(Path(os.path.abspath(link.source_file.parent)))
+        inside = not repository or Path(os.path.abspath(link.target)).is_relative_to(repository)
+        outside = None if inside else _outside_repository(link, link.target)
+    else:
+        outside = _check_outside_repository(link, link.target, root, on_github=False)
+    if outside is not None:
+        return outside
+    path = link.source_file.parent / link.target
+    if os.path.isfile(path):
+        return CheckResult(link=link, status=LinkStatus.OK)
+    return CheckResult(
+        link=link, status=LinkStatus.BROKEN, message=f"Included file does not exist: {path}"
+    )
+
+
+def _check_snippet(link: LinkRef, folders: list[Path], config: Path | None) -> CheckResult:
+    """Verify a MkDocs snippet, whose path is relative to where MkDocs runs or to base_path."""
+    repository = _repository_root(folders[0])
+    inside = [
+        folder
+        for folder in folders
+        if not repository or Path(os.path.abspath(folder / link.target)).is_relative_to(repository)
+    ]
+    found = [folder for folder in inside if os.path.isfile(folder / link.target)]
+    # MkDocs runs beside its configuration or above it, and looks only there without a base_path.
+    if found and (config is None or config.parent.is_relative_to(found[-1])):
+        return CheckResult(link=link, status=LinkStatus.OK)
+    sets_base_path = config and re.search(
+        r"^[^#\n]*\bbase_path\b", _read_config(config), re.MULTILINE
+    )
+    if found and sets_base_path:
+        return CheckResult(link=link, status=LinkStatus.OK)
+    if found:
+        return CheckResult(
+            link=link,
+            status=LinkStatus.REVIEW,
+            message=f"Snippet is in {found[-1]}, where MkDocs looks only if base_path names it",
+        )
+    if config and sets_base_path:
+        return CheckResult(
+            link=link,
+            status=LinkStatus.REVIEW,
+            message=f"Snippet was not found, but {config.name} sets base_path; review it manually",
+        )
+    if len(inside) < len(folders):
+        return _outside_repository(link, link.target)
+    return CheckResult(
+        link=link,
+        status=LinkStatus.BROKEN,
+        message=f"Included file does not exist in {folders[0]} or a folder above it",
+    )
+
+
+def _check_transclusions(source: Path, text: str, root: Path) -> list[CheckResult]:
+    """Check the files that mdBook and MkDocs would copy into a page."""
+    folders = _folders_above(source, root)
+    is_book = _is_page_of(_find_config(folders, "book.toml"), folders[0])
+    config = _find_config(folders, "mkdocs.yml", "mkdocs.yaml")
+    includes = extract_mdbook_includes(source, text, is_book=is_book)
+    snippets = extract_snippets(source, text, is_site=_is_page_of(config, folders[0]))
+    return [_check_mdbook_include(link, root) for link in includes] + [
+        _check_snippet(link, folders, config) for link in snippets
+    ]
 
 
 def _request_url(url: str, method: str, timeout: float) -> _RequestResult:
@@ -505,6 +635,15 @@ def run_checks(
             compiled_ignores.append(re.compile(pattern))
         except re.error as exc:
             raise ValueError(f"invalid --ignore-url regex {pattern!r}: {exc}") from exc
+
+    def is_ignored(link: LinkRef) -> bool:
+        # Ignore patterns match the link target or the source file
+        # path, so generated directories can be skipped wholesale.
+        return any(
+            pattern.search(link.target) or pattern.search(link.source_file.as_posix())
+            for pattern in compiled_ignores
+        )
+
     md_files = find_markdown_files(root)
     anchor_cache: dict[Path, set[str]] = {}
 
@@ -515,13 +654,13 @@ def run_checks(
         text = md_file.read_text(encoding="utf-8", errors="replace")
         anchor_cache[md_file.resolve()] = extract_anchors(text)
 
+        for result in _check_transclusions(md_file, text, root):
+            if is_ignored(result.link):
+                result = CheckResult(link=result.link, status=LinkStatus.SKIPPED)
+            results.append(result)
+
         for link in extract_links(md_file, text):
-            # Ignore patterns match the link target or the source file
-            # path, so generated directories can be skipped wholesale.
-            if any(
-                pattern.search(link.target) or pattern.search(link.source_file.as_posix())
-                for pattern in compiled_ignores
-            ):
+            if is_ignored(link):
                 results.append(CheckResult(link=link, status=LinkStatus.SKIPPED))
                 continue
 

@@ -88,6 +88,17 @@ _MYST_OPTION_RE = re.compile(
     r"""^\s*:(?!::)(?:name:\s*(?P<quote>["']?)(?P<label>\S.*?)(?P=quote)\s*$)?"""
 )
 
+# mdBook: {{#include file.rs:2:10}}, or a quoted path. The range or anchor after it is not checked.
+_MDBOOK_INCLUDE_RE = re.compile(
+    r"""\{\{\s*#(?:include|rustdoc_include|playground)\s+"""
+    r"""(?:"(?P<quoted>(?:\\.|[^"\\{}])++)"|(?P<path>[^\s:"{}][^\s:{}]*+))[^{}]*\}\}"""
+)
+# MkDocs snippets: --8<-- "file.md:2:10", or paths on lines of their own between two bare markers.
+_SNIPPET_RE = re.compile(
+    r"""^[ \t]*-+8<-+(?:[ \t]+(?P<quote>["'])(?P<path>(?:(?!(?P=quote)).)+)(?P=quote))?$"""
+)
+_SNIPPET_SECTION_RE = re.compile(r"[a-zA-Z][-_0-9a-zA-Z]*")
+
 # Any URI scheme (mailto:, vscode:, doi:, ...) or protocol-relative //host
 # destination can never be a repo file, so it is skipped like mailto today.
 # http(s) is the exception: those stay external and are still checked.
@@ -1054,4 +1065,80 @@ def extract_links(file_path: Path, markdown_text: str) -> list[LinkRef]:
                 )
             )
 
+    return links
+
+
+def _lines_without_code(markdown_text: str) -> list[str]:
+    """Return the lines of a file that no site generator reads, where code only shows the syntax.
+
+    Code, HTML comments and frontmatter are left out, and every line keeps its number.
+    """
+    lines = _strip_html_comments(_blank_frontmatter(markdown_text)).splitlines()
+    kept = {number: line for number, line, _ in _inline_lines(list(_link_content_lines(lines)))}
+    return [kept.get(number, "") for number in range(1, len(lines) + 1)]
+
+
+def _without_escaped_include(line: str) -> str:
+    """Remove what a backslash keeps mdBook from reading, up to the last "}}" of the line."""
+    start, end = line.find("\\{{#"), line.rfind("}}")
+    return line[:start] + line[end + 2 :] if 0 <= start < end else line
+
+
+def extract_mdbook_includes(
+    file_path: Path, markdown_text: str, *, is_book: bool = False
+) -> list[LinkRef]:
+    """Extract the files that mdBook includes.
+
+    It reads the pages of a book before their Markdown, so there every line counts.
+    """
+    lines = markdown_text.splitlines() if is_book else _lines_without_code(markdown_text)
+    text = "\n".join(map(_without_escaped_include, lines))
+    links: list[LinkRef] = []
+    number, counted = 1, 0
+    for match in _MDBOOK_INCLUDE_RE.finditer(text):
+        number += text.count("\n", counted, match.start())
+        counted = match.start()
+        quoted = match["quoted"]
+        target = re.sub(r'\\(["\\])', r"\1", quoted) if quoted else match["path"]
+        links.append(LinkRef(file_path, number, target, is_external=False))
+    return links
+
+
+def _snippet_path(written: str) -> str:
+    """Return the path of a snippet without its lines or section, or "" if it names no file."""
+    path = written.strip()
+    if path.lower().startswith((";", "http://", "https://")) or "{{" in path or "{%" in path:
+        return ""
+    name, colon, section = path.rpartition(":")
+    if colon and _SNIPPET_SECTION_RE.fullmatch(section):
+        return name.strip()
+    # A file name can have a colon too: the lines start at the first one with only numbers after it.
+    name = path.rstrip("-0123456789:,")
+    digits, colon, _ = path[len(name) :].partition(":")
+    return (name + digits).strip() if colon else path
+
+
+def extract_snippets(
+    file_path: Path, markdown_text: str, *, is_site: bool = False
+) -> list[LinkRef]:
+    """Extract the snippets that MkDocs includes, in its site also those in code and comments."""
+    written = markdown_text.splitlines()
+    links: list[LinkRef] = []
+    in_block = False
+    if is_site:
+        lines = _blank_frontmatter(markdown_text).splitlines()
+    else:
+        lines = _lines_without_code(markdown_text)
+    for number, line in enumerate(lines, start=1):
+        # A marker has its line for itself, so code beside it rules it out.
+        match = _SNIPPET_RE.match(line) if line == written[number - 1] else None
+        if match and match["path"] is None:
+            # Elsewhere a bare marker is a line to cut along. A block can go on to the last line.
+            in_block = is_site and not in_block
+            continue
+        if match and in_block:
+            continue
+        path = _snippet_path(match["path"] if match else line if in_block else "")
+        if path:
+            links.append(LinkRef(file_path, number, path, is_external=False))
     return links

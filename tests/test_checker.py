@@ -554,3 +554,139 @@ def test_links_to_templates_and_myst_targets(tmp_path: Path) -> None:
         "guide.md#other": LinkStatus.BROKEN,
         "missing.md": LinkStatus.BROKEN,
     }
+
+
+def _check(root: Path) -> dict[str, LinkStatus]:
+    return {r.link.target: r.status for r in run_checks(root, internal_only=True)}
+
+
+def test_mdbook_includes_are_relative_to_the_page(tmp_path: Path) -> None:
+    (tmp_path / "book.toml").touch()
+    (tmp_path / "src/listings").mkdir(parents=True)
+    (tmp_path / "src/listings/main.rs").touch()
+    (tmp_path / "top.md").touch()
+    (tmp_path / "src/page.md").write_text(
+        "```rust\n{{#include listings/main.rs:2:4}}\n{{#include listings/gone.rs}}\n```\n"
+        "{{#include ../top.md}} {{#include top.md}} {{#include listings}}\n"
+    )
+    assert _check(tmp_path) == {
+        "listings/main.rs": LinkStatus.OK,
+        "listings/gone.rs": LinkStatus.BROKEN,
+        "../top.md": LinkStatus.OK,
+        "top.md": LinkStatus.BROKEN,
+        "listings": LinkStatus.BROKEN,
+    }
+
+
+def test_an_include_never_means_a_github_page(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "page.md").write_text("{{#include ../../releases}} [link](../../issues)\n")
+    assert _check(tmp_path) == {
+        "../../releases": LinkStatus.REVIEW,
+        "../../issues": LinkStatus.SKIPPED,
+    }
+
+
+def test_an_include_by_absolute_path_is_checked_only_inside_the_repository(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    for path in (repo / "inside.rs", tmp_path / "outside.rs"):
+        path.touch()
+    targets = [
+        (folder / name).as_posix()
+        for folder in (repo, tmp_path, repo / "..")
+        for name in ("inside.rs", "outside.rs")
+    ]
+    (repo / "page.md").write_text("".join(f'{{{{#include "{target}"}}}}\n' for target in targets))
+    outside = dict.fromkeys(targets[2:], LinkStatus.REVIEW)
+    assert _check(repo) == {
+        targets[0]: LinkStatus.OK,
+        targets[1]: LinkStatus.BROKEN,
+        **outside,
+    }
+
+
+def test_snippets_are_found_beside_the_page_or_above_it(tmp_path: Path) -> None:
+    (tmp_path / "docs/guide").mkdir(parents=True)
+    for name in ("LICENSE", "docs/abbr.md", "docs/guide/part.md"):
+        (tmp_path / name).touch()
+    (tmp_path / "docs/guide/page.md").write_text(
+        '--8<-- "LICENSE"\n--8<-- "abbr.md"\n--8<-- "part.md:2:3"\n--8<-- "gone.md"\n'
+    )
+    found = dict.fromkeys(("LICENSE", "abbr.md", "part.md"), LinkStatus.OK)
+    # Scanning one page finds the same folders once the repository is known.
+    (tmp_path / ".git").mkdir()
+    for root in (tmp_path, tmp_path / "docs/guide/page.md"):
+        assert _check(root) == {**found, "gone.md": LinkStatus.BROKEN}
+
+
+def test_a_snippet_outside_the_repository_is_not_checked(tmp_path: Path) -> None:
+    repository = tmp_path / "repository"
+    (repository / "docs").mkdir(parents=True)
+    (repository / ".git").mkdir()
+    (tmp_path / "outside.txt").touch()
+    (repository / "LICENSE").touch()
+    absolute = (tmp_path / "outside.txt").as_posix()
+    targets = ("../outside.txt", "../gone.txt", absolute, "../LICENSE", "docs/../LICENSE")
+    (repository / "docs/page.md").write_text("".join(f'--8<-- "{t}"\n' for t in targets))
+    assert _check(repository) == {
+        **dict.fromkeys(targets[:3], LinkStatus.REVIEW),
+        **dict.fromkeys(targets[3:], LinkStatus.OK),
+    }
+
+
+def test_mkdocs_yml_says_where_snippets_are(tmp_path: Path) -> None:
+    (tmp_path / "site/docs").mkdir(parents=True)
+    for name in ("LICENSE", "site/top.md", "site/docs/part.md"):
+        (tmp_path / name).touch()
+    (tmp_path / "site/docs/page.md").write_text(
+        '--8<-- "LICENSE"\n--8<-- "top.md"\n--8<-- "part.md"\n--8<-- "gone.md"\n'
+    )
+    # MkDocs runs beside its configuration or above it, so part.md needs a base_path.
+    found = {"LICENSE": LinkStatus.OK, "top.md": LinkStatus.OK}
+    unset = {**found, "part.md": LinkStatus.REVIEW, "gone.md": LinkStatus.BROKEN}
+    is_set = {**found, "part.md": LinkStatus.OK, "gone.md": LinkStatus.REVIEW}
+    base_path = "markdown_extensions:\n  - pymdownx.snippets:\n      base_path: [parts]\n"
+    config, common = tmp_path / "site/mkdocs.yml", tmp_path / "common.yml"
+    common.write_text(base_path)
+    for text, expected in (
+        ("# base_path: old\n", unset),
+        (base_path, is_set),
+        ("INHERIT: ../common.yml\n", is_set),
+        ("INHERIT: '../common.yml'  # shared\n", is_set),
+        ("INHERIT: missing.yml\n", unset),
+        ("INHERIT: mkdocs.yml\n", unset),
+    ):
+        config.write_text(text)
+        assert _check(tmp_path) == expected, text
+
+
+def test_ignore_patterns_cover_transclusions(tmp_path: Path) -> None:
+    (tmp_path / "page.md").write_text("{{#include generated/api.md}}\n")
+    results = run_checks(tmp_path, internal_only=True, ignore_patterns=["^generated/"])
+    assert [r.status for r in results] == [LinkStatus.SKIPPED]
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "pages"),
+    [
+        ("book.toml", "", "src"),
+        ("book.toml", "[book]\nsrc = 'text'\n", "text"),
+        ("book.toml", "not toml", "src"),
+        ("mkdocs.yml", "site_name: Docs\n", "docs"),
+        ("mkdocs.yaml", "docs_dir: 'text'  # here\n", "text"),
+        ("mkdocs.yml", 'docs_dir: "my docs"\n', "my docs"),
+        ("mkdocs.yml", "docs_dir: my docs # here\n", "my docs"),
+    ],
+)
+def test_transclusions_in_code_count_only_in_the_pages_of_a_site(
+    tmp_path: Path, name: str, text: str, pages: str
+) -> None:
+    (tmp_path / name).write_text(text)
+    syntax = "{{#include gone.md}}" if name == "book.toml" else '--8<-- "gone.md"'
+    (tmp_path / pages).mkdir()
+    for page in (tmp_path / "CONTRIBUTING.md", tmp_path / pages / "page.md"):
+        page.write_text(f"```\n{syntax}\n```\n")
+    results = run_checks(tmp_path, internal_only=True)
+    assert [r.link.source_file for r in results] == [tmp_path / pages / "page.md"]
+    assert results[0].status is LinkStatus.BROKEN

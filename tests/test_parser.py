@@ -5,7 +5,13 @@ from pathlib import Path
 
 import pytest
 
-from linkguard.parser import extract_anchors, extract_links, slugify_heading
+from linkguard.parser import (
+    extract_anchors,
+    extract_links,
+    extract_mdbook_includes,
+    extract_snippets,
+    slugify_heading,
+)
 
 
 def test_slugify_heading() -> None:
@@ -1292,3 +1298,113 @@ def test_deeply_nested_myst_directives_take_linear_time() -> None:
     start = time.perf_counter()
     assert extract_anchors(markdown) == {"first"}
     assert time.perf_counter() - start < 2
+
+
+def test_mdbook_includes_are_read_without_their_range() -> None:
+    markdown = r"""---
+title: "{{#include title.md}}"
+---
+{{#include a.md}} and {{ #include dir/b.rs:2:10 }}
+{{#rustdoc_include c.rs:setup}} {{#playground d.rs editable}} {{#include "my \"e\".md":3}}
+\{{#include escaped.md}} {{#include also-escaped.md}}
+{{#title Not a file}} {{#include {{ name }}.md}} `{{#include in-code.md}}`
+<!-- {{#include comment.md}} -->
+
+```rust
+{{#include listing.rs}}
+```
+{{#include
+next-line.md}} {{#include wrapped.md:2:
+}} `{{#include
+in-long-code.md}}`
+"""
+    outside = {(4, "a.md"), (4, "dir/b.rs"), (5, "c.rs"), (5, "d.rs"), (5, 'my "e".md')}
+    outside |= {(13, "next-line.md"), (14, "wrapped.md")}
+    # mdBook reads a page before its Markdown, so there code and comments make no difference.
+    in_book = {(2, "title.md"), (7, "in-code.md"), (8, "comment.md"), (11, "listing.rs")}
+    in_book.add((15, "in-long-code.md"))
+    for is_book, expected in ((False, outside), (True, outside | in_book)):
+        links = extract_mdbook_includes(Path("doc.md"), markdown, is_book=is_book)
+        assert {(link.line_number, link.target) for link in links} == expected
+
+
+def test_snippets_are_read_without_their_lines_or_section() -> None:
+    markdown = """--8<-- "a.md"
+- item
+
+    -8<- 'b.md:4:6'
+
+--8<-- "c.md:1:3,5:6"
+--8<-- "d.md:part"
+;--8<-- "escaped.md"
+--8<-- "; off.md"
+--8<-- "https://example.com/e.md"
+--8<-- "{{ name }}.md"
+text --8<-- "not-on-its-own-line.md"
+# --8<-- [start:part]
+
+```python
+--8<-- "code.py"
+```
+
+---8<---
+block-1.md
+
+; off.md
+block-2.md:7
+---8<---
+
+<!--
+--8<-- "comment.md"
+-->
+
+`
+--8<-- "long-code.md"
+`
+
+`code`--8<-- "beside-code.md"
+
+---8<---
+not-closed.md
+"""
+    outside = [(1, "a.md"), (4, "b.md"), (6, "c.md"), (7, "d.md")]
+    site = [(16, "code.py"), (20, "block-1.md"), (23, "block-2.md")]
+    site += [(27, "comment.md"), (31, "long-code.md"), (37, "not-closed.md")]
+    for is_site, only_in_a_site in ((False, []), (True, site)):
+        links = extract_snippets(Path("doc.md"), markdown, is_site=is_site)
+        assert [(link.line_number, link.target) for link in links] == outside + only_in_a_site
+
+
+@pytest.mark.parametrize(
+    ("written", "path"),
+    [
+        ("part:one.md", "part:one.md"),
+        ("part:one.md:2:3", "part:one.md"),
+        ("part:1:intro", "part:1"),
+        ("part-1:-3:-1,5", "part-1"),
+        ("part.md :2:3", "part.md"),
+        ("part.md :intro", "part.md"),
+        ("LICENSE", "LICENSE"),
+        ("HTTPS://example.com/part.md", None),
+        ("Http://example.com/part.md", None),
+    ],
+)
+def test_the_path_of_a_snippet(written: str, path: str | None) -> None:
+    links = extract_snippets(Path("doc.md"), f'--8<-- "{written}"\n')
+    assert [link.target for link in links] == ([path] if path else [])
+
+
+def test_unfinished_transclusions_take_linear_time() -> None:
+    start = time.perf_counter()
+    for text in (
+        "{{#include a" * 20_000,
+        "{{#include\n" * 20_000,
+        "{{#include " + "a" * 100_000,
+        "\\{{#" * 40_000,
+        '--8<-- "a' * 20_000,
+        "`\n{{#include" * 20_000,
+        "-" * 200_000,
+    ):
+        assert extract_mdbook_includes(Path("doc.md"), text, is_book=True) == []
+        assert extract_snippets(Path("doc.md"), text, is_site=True) == []
+    assert time.perf_counter() - start < 5
