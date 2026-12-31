@@ -2,6 +2,7 @@
 
 import html
 import re
+import unicodedata
 from collections.abc import Iterable, Iterator
 from html.parser import HTMLParser
 from pathlib import Path
@@ -52,7 +53,10 @@ _RAW_TEXT_CLOSE_RE = re.compile(r"</(?:script|style|pre|textarea)>", re.IGNORECA
 _HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$")
 _SETEXT_RE = re.compile(r"^\s{0,3}(=+|-+)\s*$")
 # The info string after a backtick fence cannot hold a backtick: "```code```" is inline code.
-_FENCE_RE = re.compile(r"^\s*(?P<marker>`{3,}(?!.*`)|~{3,})(?P<info>.*)$")
+# Colons fence code only in a MyST directive such as ":::{code-block}"; a bare ":::" can close it.
+_FENCE_RE = re.compile(
+    r"^\s*(?P<marker>`{3,}(?!.*`)|~{3,}|:{3,}(?=\s*(?:\{(?:source)?code[^}\s]*\}|$)))(?P<info>.*)$"
+)
 # A code span ends at the next run of as many backticks as it started with. Escapes and runs that
 # open no span match too, without "span", so that a search never starts in the middle of one.
 # Possessive, so a run without a partner is passed over once instead of once per character.
@@ -74,6 +78,15 @@ _EMPHASIS_RE = re.compile(r"(?<![\w\\])(_{1,2})(?![_\s])(.+?)(?<![\s_])\1(?!\w)"
 # and footnote definitions "[^1]:" (rendered as #fn:1 by MkDocs/Python-Markdown).
 _ATTR_ID_RE = re.compile(r"\{#([A-Za-z0-9_.:-]+)\}")
 _FOOTNOTE_DEF_RE = re.compile(r"^\s{0,3}\[\^([^\]]+)\]:")
+# MyST: "(label)=" on a line of its own, and the option ":name: label" of a directive, such as
+# "```{figure} image.png" or ":::{note}". The options are the lines right after its opening.
+_MYST_TARGET_RE = re.compile(r"^\s*\((?P<label>.+)\)=\s*$")
+_MYST_DIRECTIVE_RE = re.compile(
+    r"^\s*(?:`{3,}+(?!.*`)|~{3,}|:{3,})\s*\{(?P<name>[a-zA-Z][\w:+.-]*)\}"
+)
+_MYST_OPTION_RE = re.compile(
+    r"""^\s*:(?!::)(?:name:\s*(?P<quote>["']?)(?P<label>\S.*?)(?P=quote)\s*$)?"""
+)
 
 # Any URI scheme (mailto:, vscode:, doi:, ...) or protocol-relative //host
 # destination can never be a repo file, so it is skipped like mailto today.
@@ -88,23 +101,58 @@ _REFERENCE_DEF_RE = re.compile(
 _REFERENCE_USE_RE = re.compile(rf"!?(\[({_LINK_LABEL})\])(\[({_LINK_LABEL})\])?")
 
 
+# The letters that docutils spells out in an id. Others lose their accent or are left out.
+_DOCUTILS_LETTERS = str.maketrans(
+    "øđħıłŧƀƃƈƌƒƙƚƞƥƫƭƴƶǥȥȴȵȶȷȼȿɀɇɉɋɍɏ", "odhiltbbcdfklnpttyzgzlntjcszejqry"
+) | str.maketrans({"ß": "sz", "æ": "ae", "œ": "oe", "ȸ": "db", "ȹ": "qp"})
+
+# A real page nests a few directives. The limit keeps thousands of open ones from being read
+# again at each level.
+_MAX_DIRECTIVE_DEPTH = 20
+
+
+def _indent(line: str) -> int:
+    text = line.expandtabs(4)
+    return len(text) - len(text.lstrip(" "))
+
+
+def _fence_opening(line: str, container: int = 0) -> re.Match[str] | None:
+    """Match the line that opens a fence. Four spaces into its container a colon fence is code."""
+    match = _FENCE_RE.match(line)
+    if match and match["marker"][0] == ":":
+        if not match["info"].strip() or _indent(line) - container >= 4:
+            return None
+    return match
+
+
+def _innermost_container(line: str, list_indents: list[int]) -> int:
+    """Drop the list items that a line is outside of, and return the content indentation left."""
+    while list_indents and _indent(line) < list_indents[-1]:
+        list_indents.pop()
+    return list_indents[-1] if list_indents else 0
+
+
 class _FenceTracker:
     """Follow fenced code blocks line by line, by the CommonMark rules."""
 
     def __init__(self) -> None:
         self._marker = ""
 
-    def covers(self, line: str) -> bool:
+    def covers(self, line: str, container: int = 0) -> bool:
         """Return whether a line belongs to a fenced block, its fence lines included."""
-        match = _FENCE_RE.match(line)
         if not self._marker:
-            if match:
-                self._marker = match["marker"]
-            return match is not None
+            opening = _fence_opening(line, container)
+            self._marker = opening["marker"] if opening else ""
+            return self.is_open
+        match = _FENCE_RE.match(line)
         # Only the same character closes a fence, at least as often and with nothing after it.
         if match and match["marker"].startswith(self._marker) and not match["info"].strip():
             self._marker = ""
         return True
+
+    def left_by(self, line: str, container: int) -> bool:
+        """Return whether a line leaves the list item that holds an open colon fence."""
+        return self._marker.startswith(":") and bool(line.strip()) and _indent(line) < container
 
     @property
     def is_open(self) -> bool:
@@ -201,13 +249,20 @@ def _tag_quote(text: str, quote: str = "") -> str | None:
     return quote
 
 
-def _anchor_lines(lines: Iterable[str]) -> Iterator[tuple[str, str | None]]:
+def _anchor_lines(
+    lines: Iterable[str], directive_bodies: list[list[str]]
+) -> Iterator[tuple[str, str | None]]:
     """Yield raw lines and their blockquote content; blank fenced lines separate headings.
 
-    Content is None for raw HTML, where only HTML anchors count.
+    Content is None for raw HTML, where only HTML anchors count, and blank for MyST markup
+    in indented code.
+    The body of each fenced MyST directive is added to directive_bodies: all of it where it is
+    Markdown, and only the options of a code directive.
     """
     fence = _FenceTracker()
     fence_depth = 0
+    directive: re.Match[str] | None = None
+    directive_indent = 0
     comment_depth: int | None = None
     raw_depth: int | None = None
     raw_indent = 0
@@ -268,8 +323,12 @@ def _anchor_lines(lines: Iterable[str]) -> Iterator[tuple[str, str | None]]:
                 yield line, None
                 continue
         raw_depth = None
-        if fence.is_open and depth < fence_depth:
-            # Leaving the quote also ends any still-open fence inside it.
+        container = (list_indents.get(fence_depth) or [0])[-1]
+        if fence.is_open and (
+            depth < fence_depth or fence.left_by(quoted[offsets[fence_depth] :], container)
+        ):
+            # Leaving the quote also ends any still-open fence inside it. A list item does so
+            # for a colon fence.
             fence = _FenceTracker()
         # Prune exited list containers before a new fence or blockquote can
         # return early. Lines inside an already-open literal block are not
@@ -309,13 +368,31 @@ def _anchor_lines(lines: Iterable[str]) -> Iterator[tuple[str, str | None]]:
                     paragraphs.discard(level)
                     reference_only.discard(level)
         candidate = quoted[offsets[fence_depth] :]
+        was_open = fence.is_open
+        container = (list_indents.get(fence_depth) or [0])[-1]
         if fence_depth and candidate.startswith("    "):
             covered = fence.is_open
         else:
-            covered = fence.covers(candidate)
+            covered = fence.covers(candidate, container)
         if covered:
             paragraphs.discard(depth)
             reference_only.discard(depth)
+            text = candidate.expandtabs(4)
+            if not was_open:
+                directive = _MYST_DIRECTIVE_RE.match(text)
+                directive_indent = len(text) - len(text.lstrip(" "))
+                if directive and directive_indent - container < 4:
+                    directive_bodies.append([])
+                else:
+                    directive = None
+            elif directive and fence.is_open:
+                body_line = text[min(directive_indent, len(text) - len(text.lstrip(" "))) :]
+                if directive["name"].startswith(("code", "sourcecode")) and not (
+                    _MYST_OPTION_RE.match(body_line)
+                ):
+                    directive = None
+                else:
+                    directive_bodies[-1].append(body_line)
             yield "", ""
             continue
         indents = list_indents.setdefault(depth, [])
@@ -357,6 +434,7 @@ def _anchor_lines(lines: Iterable[str]) -> Iterator[tuple[str, str | None]]:
             raw_depth = depth
             raw_indent = container
         content = relative[container:]
+        myst = _MYST_TARGET_RE.match(content) or _MYST_DIRECTIVE_RE.match(content)
         if (
             not content.strip()
             or opening
@@ -392,7 +470,25 @@ def _anchor_lines(lines: Iterable[str]) -> Iterator[tuple[str, str | None]]:
             comment_depth = depth
             yield "", ""
             continue
+        if myst:
+            # Four spaces into its container this is code, or the paragraph above goes on.
+            yield line, content if indent - container < 4 else ""
+            continue
         yield line, quoted[offsets[-1] :] if depth else line
+
+
+def _myst_anchors(content: str, in_options: bool) -> tuple[set[str], bool]:
+    """Return the anchors that a line declares, and whether the next line can be an option.
+
+    A label can be linked by its name and by the id that docutils makes of it for the page.
+    """
+    option = _MYST_OPTION_RE.match(content) if in_options else None
+    match = option or _MYST_TARGET_RE.match(content)
+    label = match["label"].strip().lower() if match and match["label"] else ""
+    plain = label.translate(_DOCUTILS_LETTERS)
+    plain = unicodedata.normalize("NFKD", plain).encode("ascii", "ignore").decode()
+    html_id = re.sub(r"^[-0-9]+|-+$", "", re.sub(r"[^a-z0-9]+", "-", plain))
+    return {label, html_id} - {""}, bool(option or _MYST_DIRECTIVE_RE.match(content))
 
 
 def extract_anchors(markdown_text: str) -> set[str]:
@@ -407,9 +503,17 @@ def extract_anchors(markdown_text: str) -> set[str]:
         definitions = _reference_definitions(_link_content_lines(lines))
 
     previous = ""
-    for line, content in _anchor_lines(markdown_text.splitlines()):
+    in_options = False
+    directive_bodies: list[list[str]] = []
+    for line, content in _anchor_lines(markdown_text.splitlines(), directive_bodies):
         if content is None:
             html_lines.append(line)
+            previous = ""
+            in_options = False
+            continue
+        labels, in_options = _myst_anchors(content, in_options)
+        if labels:
+            anchors |= labels
             previous = ""
             continue
         anchors.update(match.group(1).lower() for match in _ATTR_ID_RE.finditer(line))
@@ -448,6 +552,15 @@ def extract_anchors(markdown_text: str) -> set[str]:
         parser.feed("\n".join(html_lines))
         parser.close()
         anchors.update(parser.anchors)
+
+    for _ in range(_MAX_DIRECTIVE_DEPTH):
+        nested: list[list[str]] = []
+        for body in directive_bodies:
+            in_options = True
+            for _, content in _anchor_lines(body, nested):
+                labels, in_options = _myst_anchors(content or "", in_options)
+                anchors |= labels
+        directive_bodies = nested
     return anchors
 
 
@@ -456,11 +569,29 @@ def _strip_html_comments(markdown_text: str) -> str:
     out_lines: list[str] = []
     fence = _FenceTracker()
     in_comment = False
+    list_indents: list[int] = []
 
     for line in markdown_text.splitlines():
-        if not in_comment and fence.covers(line):
-            out_lines.append(line)
-            continue
+        if fence.left_by(line, list_indents[-1] if list_indents else 0):
+            fence = _FenceTracker()
+        if not in_comment:
+            container = 0
+            if not fence.is_open and line.strip():
+                container = _innermost_container(line, list_indents)
+                expanded = line.expandtabs(4)
+                breaks = _thematic_suffix_range(expanded) or (0, -1)
+                item = container
+                while (
+                    (marker := _ANCHOR_LIST_MARKER_RE.match(expanded, item))
+                    and marker[0].endswith(" ")
+                    and len(marker[1]) < 4
+                    and not breaks[0] <= item + len(marker[1]) <= breaks[1]
+                ):
+                    item = marker.end()
+                    list_indents.append(item)
+            if fence.covers(line, container):
+                out_lines.append(line)
+                continue
 
         result: list[str] = []
         i = 0
@@ -525,7 +656,7 @@ def _anchor_block_start(content: str) -> bool:
     return bool(
         _HEADING_RE.match(content)
         or _THEMATIC_BREAK_RE.match(content)
-        or _FENCE_RE.match(content)
+        or _fence_opening(content)
         or _QUOTE_MARKER_RE.match(content)
         or _RAW_TEXT_OPEN_RE.match(content)
         or _HTML_TAG_START_RE.match(content)
@@ -544,17 +675,17 @@ def _link_content_lines(lines: list[str]) -> Iterator[tuple[int, str]]:
     paragraph = False
     list_indents: list[int] = []
     for number, line in enumerate(lines, start=1):
-        if fence.is_open:
+        if fence.is_open and not fence.left_by(line, list_indents[-1] if list_indents else 0):
             fence.covers(line)
             continue
+        if fence.is_open:
+            fence = _FenceTracker()
         if not line.strip():
             paragraph = False
             continue
         expanded = line.expandtabs(4)
         indent = len(expanded) - len(expanded.lstrip(" "))
-        while list_indents and indent < list_indents[-1]:
-            list_indents.pop()
-        container = list_indents[-1] if list_indents else 0
+        container = _innermost_container(line, list_indents)
         relative = expanded[container:]
         if indent - container >= 4 and not paragraph:
             continue
@@ -724,6 +855,9 @@ def extract_links(file_path: Path, markdown_text: str) -> list[LinkRef]:
             if not target or target.startswith("//"):
                 continue
             if not is_external and _SCHEME_RE.match(target):
+                continue
+            # A template expression (Jinja, Liquid, Nunjucks) is a path only after the build.
+            if "{{" in target or "{%" in target:
                 continue
             links.append(
                 LinkRef(

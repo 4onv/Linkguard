@@ -1017,3 +1017,126 @@ def test_true_thematic_break_exits_list_before_raw_html():
 @pytest.mark.parametrize("prefix", ["-", "*", "+", "1.", "9."])
 def test_deep_nested_list_markers_keep_target_heading(prefix):
     assert "after" in extract_anchors((prefix + " ") * 4096 + "item\n# After\n")
+
+
+def test_links_to_template_expressions_are_skipped() -> None:
+    markdown = """[a]({{base}}/guide.md) [b](<{{ url }}/guide.md>) [c](<{% link guide.md %}>)
+![d]({{assets}}/logo.png) <a href="{{ url_for('page') }}">e</a> <img src="{% static 'x.png' %}">
+[f](https://{{host}}/docs) <https://{{host}}/docs> [g][ref]
+[h](missing.md) [i {{name}}](other.md) [j]({one}.md)
+
+[ref]: {{base}}/guide.md
+"""
+    targets = [link.target for link in extract_links(Path("doc.md"), markdown)]
+    assert targets == ["missing.md", "other.md", "{one}.md"]
+
+
+def test_links_in_a_colon_fenced_code_directive_are_code() -> None:
+    markdown = ":::{note}\n[a](a.md)\n:::\n:::{code-block} md\n[b](b.md)\n:::\n[c](c.md)\n"
+    assert [link.target for link in extract_links(Path("doc.md"), markdown)] == ["a.md", "c.md"]
+    # Unclosed, it ends with its list item.
+    markdown = "- item\n\n  :::{code-block} md\n  [a](a.md)\n\n[b](b.md)\n<!-- [c](c.md) -->\n"
+    assert [link.target for link in extract_links(Path("doc.md"), markdown)] == ["b.md"]
+    # Outside a list, a line further left than the opening is still code.
+    markdown = "  :::{code-block} md\n<!--\n  :::\n-->\n[c](c.md)\n"
+    assert [link.target for link in extract_links(Path("doc.md"), markdown)] == ["c.md"]
+    # In a list item its indentation counts from the item, however deep the item is.
+    markdown = "10. item\n\n    :::{code-block} md\n    <!--\n    :::\n\n[d](d.md)\n"
+    assert [link.target for link in extract_links(Path("doc.md"), markdown)] == ["d.md"]
+    # The innermost of several items on one line counts.
+    markdown = (
+        "- - item\n\n    :::{code-block} md\n    text\n\n"
+        "  <!--\n  :::\n  [e](e.md)\n  -->\n\n[f](f.md)\n"
+    )
+    assert [link.target for link in extract_links(Path("doc.md"), markdown)] == ["f.md"]
+
+
+@pytest.mark.parametrize(
+    ("markdown", "expected"),
+    [
+        ("(My-Target)=\n# Title\n", {"my-target", "title"}),
+        (
+            "Text\n(fig.1:a_b)=\n\n> (quoted)=\n> # In a quote",
+            {"fig.1:a_b", "fig-1-a-b", "quoted", "in-a-quote"},
+        ),
+        ("(label)=\n---\n# Label", {"label"}),
+        ("See (label)= here, `(code)=`\n\n    (indented)=\n\n()=", set()),
+        ("```md\n(label)=\n```", set()),
+        (
+            "```{figure} a.png\n:alt: A\n:name: Fig-A\n\nCaption\n:name: not-an-option\n```",
+            {"fig-a"},
+        ),
+        (
+            '~~~{math}\n:name: "eq-1"\nx\n~~~\n\n> ```{table}\n> :name: tab-1\n> ```',
+            {"eq-1", "tab-1"},
+        ),
+        (":::{note} Title\n:class: tip\n:name: note-1\n# Inside\n:::", {"note-1", "inside"}),
+        (":::{note}\n\n:name: after-a-blank-line\n:::\n\n:name: no-directive", set()),
+        # The body of a directive can hold targets and other directives.
+        (
+            "````{margin}\n(in-margin)=\n```{figure} a.png\n:name: nested\n```\n````\n# End",
+            {"in-margin", "nested", "end"},
+        ),
+        ("::::{grid}\n:::{card}\n:name: card-1\n:::\n::::", {"card-1"}),
+        # Examples of the syntax are code.
+        (
+            "````{code-block} md\n:name: listing\n\n(shown)=\n```{note}\n:name: shown\n```\n````",
+            {"listing"},
+        ),
+        (
+            "````md\n```{figure} a.png\n:name: shown\n```\n:::{note}\n:name: shown-too\n:::\n````",
+            set(),
+        ),
+        ("<!--\n(hidden)=\n:::{note}\n:name: hidden-too\n:::\n-->", set()),
+        ("````{note}\n```text\n(shown)=\n```\n(real)=\n````", {"real"}),
+        (
+            "````{note}\n```{code-block} md\n:name: listing\n\n(shown)=\n:name: shown\n```\n````",
+            {"listing"},
+        ),
+        ("````{note}\n\n<!--\n(hidden)=\n-->\n(real)=\n````", {"real"}),
+        (
+            ":::{code-block} text\n:name: listing\n\n(shown)=\n# Shown\n:::\n(real)=\n# End",
+            {"listing", "real", "end"},
+        ),
+        ("    :::{note}\n    :name: shown\n    :::", set()),
+        ("    ```{note}\n    :name: shown\n    ```", set()),
+        # The indentation of code counts from the list item, not from the start of the line.
+        (
+            "10. Item\n\n    :::{note}\n    :name: note-1\n    :::\n\n    (real)=\n\n"
+            "    ```{figure} a.png\n    :name: fig-1\n    ```\n\n        (shown)=\n",
+            {"note-1", "real", "fig-1"},
+        ),
+        (
+            "- (in-item)=\n  # H\n1. ```{figure} a.png\n   :name: fig-2\n   ```",
+            {"in-item", "h", "fig-2"},
+        ),
+        ("Text\n    (continued)=", set()),
+        # What opens no code directive hides nothing after it.
+        ("    :::{code-block} md\n    (shown)=\n\n# After", {"after"}),
+        (":::{code-block\n# After", {"after"}),
+        ("- item\n:::\n  <pre>\n# After", {"after"}),
+        ("- item\n\n  :::{code-block} md\n  # Shown\n\n# After", {"after"}),
+        ("> - item\n>\n>   :::{code-block} md\n>   # Shown\n>\n> # After", {"after"}),
+        # A label is linked by its name or by the id that docutils makes of it.
+        (
+            "(My Figure)=\n(1. my.figure_)=\n(my_label)=",
+            {"my figure", "my-figure", "1. my.figure_", "my_label", "my-label"},
+        ),
+        (":::{note}\n:name: Café (new)\n:::", {"café (new)", "cafe-new"}),
+        (
+            "(Straße)=\n(Smørrebrød)=\n(Łódź)=",
+            {"straße", "strasze", "smørrebrød", "smorrebrod", "łódź", "lodz"},
+        ),
+        # A code span opens no directive.
+        ("```{note}```\n:name: shown", set()),
+    ],
+)
+def test_myst_targets_and_directive_names_are_anchors(markdown: str, expected: set[str]) -> None:
+    assert extract_anchors(markdown) == expected
+
+
+def test_deeply_nested_myst_directives_take_linear_time() -> None:
+    markdown = "(first)=\n" + "```{note}\n" * 20_000
+    start = time.perf_counter()
+    assert extract_anchors(markdown) == {"first"}
+    assert time.perf_counter() - start < 2
